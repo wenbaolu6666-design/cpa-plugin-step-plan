@@ -1,4 +1,4 @@
-name: Windows release build
+name: Plugin release build
 on:
   push:
     branches: [main]
@@ -6,16 +6,33 @@ on:
 permissions:
   contents: read
 jobs:
-  windows:
-    runs-on: windows-2025
-    timeout-minutes: 15
+  build:
+    name: Build ${{ matrix.target }}-${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {target: windows, arch: amd64, runner: windows-2025, extension: dll, native: true}
+          - {target: windows, arch: arm64, runner: ubuntu-24.04, extension: dll, native: false}
+          - {target: linux, arch: amd64, runner: ubuntu-22.04, extension: so, native: true}
+          - {target: linux, arch: arm64, runner: ubuntu-22.04-arm, extension: so, native: true}
+          - {target: darwin, arch: amd64, runner: macos-15, extension: dylib, native: false}
+          - {target: darwin, arch: arm64, runner: macos-15, extension: dylib, native: true}
+    env:
+      TARGET_OS: ${{ matrix.target }}
+      TARGET_ARCH: ${{ matrix.arch }}
+      LIB_EXTENSION: ${{ matrix.extension }}
+      LLVM_MINGW_VERSION: '20261117'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
           cache: false
-      - name: Test and package the Windows amd64 plugin
+      - name: Configure Windows amd64 compiler
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $gcc = @(
@@ -27,27 +44,52 @@ jobs:
             $_ -and (Test-Path -LiteralPath $_) -and ((& $_ -dumpmachine) -eq 'x86_64-w64-mingw32')
           } | Select-Object -First 1
           if (!$gcc) { throw 'The runner does not provide an amd64 MinGW compiler' }
-          $env:PATH = (Split-Path -Parent $gcc) + ';' + $env:PATH
-          $env:CC = 'gcc'
-          $env:CGO_ENABLED = '1'
-          $versionLine = Select-String -Path internal/stepplan/plugin.go -Pattern '^\s*Version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"'
-          if (!$versionLine) { throw 'Plugin release version was not found' }
-          $version = $versionLine.Matches[0].Groups[1].Value
-          go test ./...
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          New-Item -ItemType Directory -Path out -Force | Out-Null
-          $dll = 'out/step-plan-oauth.dll'
-          go build -buildmode=c-shared -trimpath -ldflags="-s -w" -o $dll ./cmd/step-plan-plugin
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $asset = "step-plan-oauth_${version}_windows_amd64.zip"
-          $zip = Join-Path out $asset
-          Compress-Archive -LiteralPath $dll -DestinationPath $zip
-          $sum = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$sum  $asset" | Set-Content -LiteralPath 'out/checksums.txt' -Encoding ascii
+          Split-Path -Parent $gcc | Add-Content -LiteralPath $env:GITHUB_PATH
+          'CC=gcc' | Add-Content -LiteralPath $env:GITHUB_ENV
+      - name: Configure Windows arm64 cross compiler
+        if: matrix.target == 'windows' && matrix.arch == 'arm64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          stem="llvm-mingw-${LLVM_MINGW_VERSION}-ucrt-ubuntu-22.04-x86_64"
+          toolchain="$RUNNER_TEMP/llvm-mingw"
+          curl -fsSL "https://github.com/mstorsjo/llvm-mingw/releases/download/${LLVM_MINGW_VERSION}/${stem}.tar.xz" -o "$RUNNER_TEMP/llvm-mingw.tar.xz"
+          mkdir -p "$toolchain"
+          tar -xJf "$RUNNER_TEMP/llvm-mingw.tar.xz" -C "$toolchain" --strip-components=1
+          "$toolchain/bin/aarch64-w64-mingw32-gcc" --version
+          echo "$toolchain/bin" >> "$GITHUB_PATH"
+          echo "CC=aarch64-w64-mingw32-gcc" >> "$GITHUB_ENV"
+      - name: Run tests on the target platform
+        if: matrix.native
+        shell: bash
+        run: CGO_ENABLED=1 go test ./...
+      - name: Build the library and package the ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^[[:space:]]*Version[[:space:]]*=[[:space:]]*"\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)".*/\1/p' internal/stepplan/plugin.go)"
+          if [[ -z "$version" ]]; then
+            echo "Plugin release version was not found" >&2
+            exit 1
+          fi
+          export GOOS="$TARGET_OS" GOARCH="$TARGET_ARCH" CGO_ENABLED=1
+          if [[ "$TARGET_OS" == darwin ]]; then
+            export MACOSX_DEPLOYMENT_TARGET=13.0
+            if [[ "$TARGET_ARCH" == amd64 ]]; then
+              darwin_arch=x86_64
+            else
+              darwin_arch=arm64
+            fi
+            export CGO_CFLAGS="-O2 -arch $darwin_arch -mmacosx-version-min=13.0"
+            export CGO_LDFLAGS="-arch $darwin_arch -mmacosx-version-min=13.0"
+          fi
+          mkdir -p out
+          dll="step-plan-oauth.$LIB_EXTENSION"
+          go build -buildmode=c-shared -trimpath -ldflags="-s -w" -o "out/$dll" ./cmd/step-plan-plugin
+          asset="step-plan-oauth_${version}_${TARGET_OS}_${TARGET_ARCH}.zip"
+          python -m zipfile -c "out/$asset" "out/$dll"
       - uses: actions/upload-artifact@v4
         with:
-          name: step-plan-oauth-windows-amd64
-          path: |
-            out/*.zip
-            out/checksums.txt
+          name: step-plan-oauth-${{ matrix.target }}-${{ matrix.arch }}
+          path: out/*.zip
           if-no-files-found: error
