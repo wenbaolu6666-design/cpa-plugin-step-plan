@@ -1,4 +1,4 @@
-name: Windows test build
+name: Windows release build
 on:
   push:
     branches: [main]
@@ -15,7 +15,7 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
-      - name: Run tests and build the Windows DLL
+      - name: Test and package the Windows amd64 plugin
         shell: pwsh
         run: |
           $gcc = @(
@@ -26,22 +26,28 @@ jobs:
           ) | Where-Object {
             $_ -and (Test-Path -LiteralPath $_) -and ((& $_ -dumpmachine) -eq 'x86_64-w64-mingw32')
           } | Select-Object -First 1
-          if (!$gcc) { throw 'The runner does not provide amd64 MinGW' }
+          if (!$gcc) { throw 'The runner does not provide an amd64 MinGW compiler' }
           $env:PATH = (Split-Path -Parent $gcc) + ';' + $env:PATH
           $env:CC = 'gcc'
           $env:CGO_ENABLED = '1'
+          $versionLine = Select-String -Path internal/stepplan/plugin.go -Pattern '^\s*Version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"'
+          if (!$versionLine) { throw 'Plugin release version was not found' }
+          $version = $versionLine.Matches[0].Groups[1].Value
           go test ./...
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           New-Item -ItemType Directory -Path out -Force | Out-Null
-          go build -buildmode=c-shared -trimpath -ldflags="-s -w" -o 'out/step-plan-oauth-v0.1.0-test.20261202.1.dll' ./cmd/step-plan-plugin
+          $dll = 'out/step-plan-oauth.dll'
+          go build -buildmode=c-shared -trimpath -ldflags="-s -w" -o $dll ./cmd/step-plan-plugin
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $dll = 'step-plan-oauth-v0.1.0-test.20261202.1.dll'
-          $sum = (Get-FileHash -LiteralPath (Join-Path out $dll) -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$sum *$dll" | Set-Content -LiteralPath 'out/SHA256.txt' -Encoding ascii
+          $asset = "step-plan-oauth_${version}_windows_amd64.zip"
+          $zip = Join-Path out $asset
+          Compress-Archive -LiteralPath $dll -DestinationPath $zip
+          $sum = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$sum  $asset" | Set-Content -LiteralPath 'out/checksums.txt' -Encoding ascii
       - uses: actions/upload-artifact@v4
         with:
-          name: step-plan-oauth-v0.1.0-test.20261202.1-windows-amd64
+          name: step-plan-oauth-windows-amd64
           path: |
-            out/*.dll
-            out/SHA256.txt
+            out/*.zip
+            out/checksums.txt
           if-no-files-found: error

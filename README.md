@@ -2,8 +2,8 @@
 
 独立的 CPA 原生 DLL 插件。支持阶跃星辰国内 Step Plan 的浏览器授权、聊天模型发现、订阅积分查询，以及普通和流式 Chat Completions。
 
-1. 从 [GitHub Actions](https://github.com/wenbaolu6666-design/cpa-plugin-step-plan/actions) 下载 Windows amd64 产物并解压。
-2. 在 eCPA 的「插件 → 本地安装」选择 `step-plan-oauth-v0.1.0-test.20261202.1.dll`，在本地插件中启用。按 eCPA 的提示加载插件。
+1. 从 [GitHub Releases](https://github.com/wenbaolu6666-design/cpa-plugin-step-plan/releases/latest) 下载 Windows amd64 安装包并解压。
+2. 在 eCPA 的「插件 → 本地安装」选择 `step-plan-oauth.dll`，在本地插件中启用。按 eCPA 的提示加载插件。
 3. 到「接入与路由 → OAuth」打开 Step Plan 登录项并完成阶跃账号授权。
 
 插件 OAuth 标识为 `step-plan-oauth`，对外模型 ID 保留 `step-plan/` 前缀，例如 `step-plan/step-5`。聊天模型由账号的 Step Plan 模型目录决定。语音端点未集成。若当前已启用同名模型的原生测试渠道，先停用那条 Step Plan 凭据，再验证插件的用量归因。
