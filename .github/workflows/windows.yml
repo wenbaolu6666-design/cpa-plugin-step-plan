@@ -9,7 +9,7 @@ jobs:
   build:
     name: Build ${{ matrix.target }}-${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 18
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
