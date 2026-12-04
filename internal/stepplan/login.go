@@ -125,7 +125,8 @@ func (p *Plugin) pollLogin(state string) (pluginapi.AuthLoginPollResponse, error
 		State      string `json:"state"`
 		UID        string `json:"uid"`
 		Credential struct {
-			Key string `json:"api_key"`
+			Key   string         `json:"api_key"`
+			Login map[string]any `json:"login"`
 		} `json:"credential"`
 	}
 	path := loginPath + "/poll/" + url.PathEscape(session.flowID)
@@ -158,6 +159,17 @@ func (p *Plugin) pollLogin(state string) (pluginapi.AuthLoginPollResponse, error
 		sum := sha256.Sum256([]byte(identity))
 		out = loginStatus(pluginapi.AuthLoginStatusSuccess, "Step Plan authorization complete")
 		out.Auth = authData(ProviderID+"-"+hex.EncodeToString(sum[:12]), key)
+		if uid := strings.TrimSpace(resp.UID); uid != "" && !strings.ContainsAny(uid, "\r\n") {
+			out.Auth.Metadata["uid"] = uid
+		}
+		if sess, ok := parseLoginSessionMap(resp.Credential.Login); ok {
+			out.Auth.Metadata["login"] = map[string]any{
+				"access_token":  sess.AccessToken,
+				"refresh_token": sess.RefreshToken,
+				"app_id":        sess.AppID,
+				"device_id":     sess.DeviceID,
+			}
+		}
 	default:
 		out = loginStatus(pluginapi.AuthLoginStatusError, "Step Plan authorization was declined or is invalid")
 	}

@@ -1,11 +1,15 @@
 package stepplan
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -165,15 +169,27 @@ func marshal(t *testing.T, v any) []byte {
 	return b
 }
 
+func makeTestJWT(oasisID string, exp int64) string {
+	hdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256"}`))
+	body := base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf(`{"oasis_id":%s,"exp":%d}`, oasisID, exp)))
+	return hdr + "." + body + ".sig"
+}
+
 func TestPlanQuotaShowsSubscriptionAndEmptyTopUp(t *testing.T) {
+	var balanceCalls atomic.Int32
+	var refreshCalls atomic.Int32
+	freshAccess := makeTestJWT("379874586525929472", time.Now().Add(30*time.Minute).Unix())
+	staleAccess := makeTestJWT("379874586525929472", time.Now().Add(10*time.Minute).Unix())
+	refreshTok := makeTestJWT("379874586525929472", time.Now().Add(24*time.Hour).Unix())
+
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/step_plan/v1/usage":
 			if r.Method != http.MethodGet || r.Header.Get("Authorization") != "Bearer example-issued-key" {
 				t.Error("incorrect quota endpoint or credential")
 			}
-			// expires_at_ms = 1798218000000 -> 2026-12-25 17:00 UTC -> 2026-12-26 01:00 CST (UTC+8)
-			fmt.Fprint(w, `{"plan":{"name":"Token Plus"},"quota":{"credit_buckets":[
+			// subscription.expires_at_ms = 1798286035000 -> 2026-12-26 19:53:55 CST (UTC+8)
+			fmt.Fprint(w, `{"account":{"id":"379874586525929472"},"plan":{"name":"Token Plus","subscription":{"id":"17719","expires_at_ms":1798286035000}},"quota":{"credit_buckets":[
 				{"type":"subscription","total":"1600000000","remaining":"1200000000","resets_at_ms":1797695400000,"expires_at_ms":1798218000000},
 				{"type":"topup","total":1000,"remaining":0}
 			]}}`)
@@ -181,11 +197,23 @@ func TestPlanQuotaShowsSubscriptionAndEmptyTopUp(t *testing.T) {
 			if r.Method != http.MethodPost || r.Header.Get("Authorization") != "Bearer example-issued-key" || r.Header.Get("Connect-Protocol-Version") != "1" {
 				t.Error("incorrect campaign grants endpoint or headers")
 			}
-			// expire_at = 1796572799 -> 2026-12-06 23:59:59 CST (UTC+8)
 			fmt.Fprint(w, `{"status":1,"desc":"ok","total":{"credit_total":"200000000","credit_used":"0","credit_residual":"200000000"},"grants":[
 				{"series_code":"2026-1208","name":"200M","status":2,"credit_total":"200000000","credit_residual":"200000000","expire_at":"1796572799"},
 				{"series_code":"2026-old","name":"old","status":4,"credit_total":"100","credit_residual":"0","expire_at":"1999999999"}
 			]}`)
+		case passportRefreshPath:
+			refreshCalls.Add(1)
+			fmt.Fprintf(w, `{"accessToken":{"raw":%q,"mode":2,"duration":1800}}`, freshAccess)
+		case accountBalancePath:
+			call := balanceCalls.Add(1)
+			if call == 1 && strings.HasPrefix(r.Header.Get("Oasis-Token"), staleAccess+"...") {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			if !strings.HasPrefix(r.Header.Get("Oasis-Token"), freshAccess+"...") {
+				t.Errorf("expected refreshed Oasis-Token, got %q", r.Header.Get("Oasis-Token"))
+			}
+			fmt.Fprint(w, `{"balance":"9987","cost_total":"313"}`)
 		default:
 			http.NotFound(w, r)
 		}
@@ -195,8 +223,19 @@ func TestPlanQuotaShowsSubscriptionAndEmptyTopUp(t *testing.T) {
 	defer p.cancel()
 	p.authBase = server.URL
 	p.apiBase = server.URL + "/step_plan/v1"
+	p.stepCodeLoginPath = filepath.Join(t.TempDir(), "missing.json")
 	data := marshal(t, pluginapi.QuotaFetchRequest{
-		Provider: ProviderID, Metadata: map[string]any{"api_key": "example-issued-key"},
+		AuthID:   "step-plan-test",
+		Provider: ProviderID,
+		Metadata: map[string]any{
+			"api_key": "example-issued-key",
+			"login": map[string]any{
+				"access_token":  staleAccess,
+				"refresh_token": refreshTok,
+				"app_id":        "10300",
+				"device_id":     "dev-1",
+			},
+		},
 	})
 	quota, err := p.quotaForAuth(data)
 	if err != nil || quota.Subscription == nil || quota.Subscription.Plan != "Token Plus" || len(quota.Groups) != 1 {
@@ -218,6 +257,36 @@ func TestPlanQuotaShowsSubscriptionAndEmptyTopUp(t *testing.T) {
 	if rows[2].Window != "加油包" || rows[2].RemainingFraction != 0 {
 		t.Fatalf("incorrect topup bucket: %+v", rows[2])
 	}
+	if refreshCalls.Load() != 1 || len(quota.Summary) != 3 {
+		t.Fatalf("expected 3 summary metrics after token refresh, got refresh=%d summary=%+v", refreshCalls.Load(), quota.Summary)
+	}
+	if quota.Summary[0].Label != "开放平台现金余额" || quota.Summary[0].Value != 99.87 || quota.Summary[0].Currency != "CNY" {
+		t.Fatalf("unexpected balance metric: %+v", quota.Summary[0])
+	}
+	if quota.Summary[1].Label != "累计消费" || quota.Summary[1].Value != 3.13 || quota.Summary[1].Currency != "CNY" {
+		t.Fatalf("unexpected cost metric: %+v", quota.Summary[1])
+	}
+	if quota.Summary[2].Label != "Plus 有效期至 2026-12-26 19:53" || quota.Summary[2].Value != 100 {
+		t.Fatalf("unexpected expiry metric: %+v", quota.Summary[2])
+	}
+}
+
+func TestLocalStepCodeSessionAccountIsolation(t *testing.T) {
+	tmpDir := t.TempDir()
+	loginFile := filepath.Join(tmpDir, "step-login.json")
+	otherUserToken := makeTestJWT("999999999", time.Now().Add(time.Hour).Unix())
+	if err := os.WriteFile(loginFile, []byte(fmt.Sprintf(`{"accessToken":%q,"refreshToken":%q,"appId":"10300","deviceId":"dev-x"}`, otherUserToken, otherUserToken)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p := NewPlugin(nil)
+	defer p.cancel()
+	p.stepCodeLoginPath = loginFile
+	if _, ok := p.discoverLocalDashboardSession("379874586525929472", ""); ok {
+		t.Fatal("must not adopt a local StepCode session belonging to a different oasis_id")
+	}
+	if _, ok := p.discoverLocalDashboardSession("999999999", ""); !ok {
+		t.Fatal("expected matching oasis_id session to be adopted")
+	}
 }
 
 func TestPlanQuotaDegradesGracefullyAndSupportsCampaignOnly(t *testing.T) {
@@ -236,6 +305,7 @@ func TestPlanQuotaDegradesGracefullyAndSupportsCampaignOnly(t *testing.T) {
 		defer p.cancel()
 		p.authBase = server.URL
 		p.apiBase = server.URL + "/step_plan/v1"
+		p.stepCodeLoginPath = filepath.Join(t.TempDir(), "missing.json")
 		data := marshal(t, pluginapi.QuotaFetchRequest{
 			Provider: ProviderID, Metadata: map[string]any{"api_key": "example-issued-key"},
 		})
@@ -264,6 +334,7 @@ func TestPlanQuotaDegradesGracefullyAndSupportsCampaignOnly(t *testing.T) {
 		defer p.cancel()
 		p.authBase = server.URL
 		p.apiBase = server.URL + "/step_plan/v1"
+		p.stepCodeLoginPath = filepath.Join(t.TempDir(), "missing.json")
 		data := marshal(t, pluginapi.QuotaFetchRequest{
 			Provider: ProviderID, Metadata: map[string]any{"api_key": "example-issued-key"},
 		})

@@ -1,6 +1,6 @@
 # Step Plan OAuth for CLIProxyAPI
 
-独立的 CPA 动态插件。支持 Windows、Linux 和 macOS 的 amd64 与 arm64。支持阶跃星辰国内 Step Plan 的浏览器授权、聊天模型发现、活动额度与订阅积分查询，以及普通和流式 Chat Completions。
+独立的 CPA 动态插件。支持 Windows、Linux 和 macOS 的 amd64 与 arm64。支持阶跃星辰国内 Step Plan 的浏览器授权、聊天模型发现、活动额度与订阅积分查询、开放平台余额/消费与套餐有效期展示，以及普通和流式 Chat Completions。
 
 1. 从 [GitHub Releases](https://github.com/wenbaolu6666-design/cpa-plugin-step-plan/releases/latest) 下载与操作系统及 CPU 架构匹配的安装包并解压。
 2. 在 eCPA 的「插件 → 本地安装」选择 `step-plan-oauth.dll`（Windows）、`step-plan-oauth.so`（Linux）或 `step-plan-oauth.dylib`（macOS），在本地插件中启用。按 eCPA 的提示加载插件。

@@ -27,8 +27,14 @@ const (
 var cstZone = time.FixedZone("CST", 8*3600)
 
 type usageSnapshot struct {
+	Account struct {
+		ID string `json:"id"`
+	} `json:"account"`
 	Plan struct {
-		Name string `json:"name"`
+		Name         string `json:"name"`
+		Subscription *struct {
+			ExpiresAt int64 `json:"expires_at_ms"`
+		} `json:"subscription"`
 	} `json:"plan"`
 	Quota struct {
 		Buckets []struct {
@@ -180,9 +186,22 @@ func (p *Plugin) quotaForAuth(raw []byte) (pluginapi.QuotaFetchResponse, error) 
 	if !requirePlanCredential(req.Provider, key) {
 		return out, pluginabi.NewError("unauthorized", "A Step Plan OAuth credential is required", http.StatusUnauthorized)
 	}
+	cacheKey := strings.TrimSpace(req.AuthID)
+	if cacheKey == "" {
+		cacheKey = key
+	}
+	initialSess, hasInitialSess := p.getCachedSession(cacheKey)
+	if !hasInitialSess {
+		if storedSess, ok := readStoredDashboardSession(req.StorageJSON, req.Metadata); ok {
+			initialSess = storedSess
+			hasInitialSess = true
+		}
+	}
+
 	var (
 		snapshot usageSnapshot
 		grants   creditGrantsSnapshot
+		balance  *accountBalanceSnapshot
 		errUsage error
 		errGrant error
 		wg       sync.WaitGroup
@@ -196,7 +215,20 @@ func (p *Plugin) quotaForAuth(raw []byte) (pluginapi.QuotaFetchResponse, error) 
 		defer wg.Done()
 		errGrant = p.readDashboardJSON(creditGrantsPath, key, &grants)
 	}()
+	if hasInitialSess {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			balance, _ = p.fetchAccountBalance(cacheKey, req.Host.AuthDir, req.AuthID, initialSess)
+		}()
+	}
 	wg.Wait()
+
+	if !hasInitialSess && errUsage == nil && snapshot.Account.ID != "" {
+		if localSess, ok := p.discoverLocalDashboardSession(snapshot.Account.ID, req.Host.AuthDir); ok {
+			balance, _ = p.fetchAccountBalance(cacheKey, req.Host.AuthDir, req.AuthID, localSess)
+		}
+	}
 
 	var group pluginapi.QuotaGroup
 	hasCampaign := false
@@ -241,6 +273,40 @@ func (p *Plugin) quotaForAuth(raw []byte) (pluginapi.QuotaFetchResponse, error) 
 	out.Groups = []pluginapi.QuotaGroup{group}
 	if snapshot.Plan.Name != "" {
 		out.Subscription = &pluginapi.QuotaSubscription{Plan: snapshot.Plan.Name}
+	}
+	if balance != nil {
+		if bYuan, ok := parseCentsToYuan(balance.Balance); ok {
+			out.Summary = append(out.Summary, pluginapi.QuotaMetric{
+				Key:      "platform_balance",
+				Label:    "开放平台现金余额",
+				Value:    bYuan,
+				Format:   "currency",
+				Currency: "CNY",
+			})
+		}
+		if cYuan, ok := parseCentsToYuan(balance.CostTotal); ok {
+			out.Summary = append(out.Summary, pluginapi.QuotaMetric{
+				Key:      "cost_total",
+				Label:    "累计消费",
+				Value:    cYuan,
+				Format:   "currency",
+				Currency: "CNY",
+			})
+		}
+	}
+	if snapshot.Plan.Subscription != nil && snapshot.Plan.Subscription.ExpiresAt > 0 {
+		expStr := time.UnixMilli(snapshot.Plan.Subscription.ExpiresAt).In(cstZone).Format("2006-01-02 15:04")
+		prefix := "套餐有效期至 "
+		if strings.Contains(strings.ToLower(snapshot.Plan.Name), "plus") {
+			prefix = "Plus 有效期至 "
+		}
+		out.Summary = append(out.Summary, pluginapi.QuotaMetric{
+			Key:    "plan_expiry",
+			Label:  prefix + expStr,
+			Value:  100,
+			Unit:   "%",
+			Format: "number",
+		})
 	}
 	return out, nil
 }

@@ -17,7 +17,7 @@ import (
 
 const (
 	ProviderID  = "step-plan-oauth"
-	Version     = "0.1.3"
+	Version     = "0.1.4"
 	modelID     = "step-5"
 	modelPrefix = "step-plan/"
 	modelAlias  = modelPrefix + modelID
@@ -28,14 +28,17 @@ const (
 var modelIDPattern = regexp.MustCompile("^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 type Plugin struct {
-	ctx      context.Context
-	cancel   context.CancelFunc
-	client   *http.Client
-	authBase string
-	apiBase  string
-	hostCall func(string, []byte) ([]byte, error)
-	loginsMu sync.Mutex
-	logins   map[string]*login
+	ctx               context.Context
+	cancel            context.CancelFunc
+	client            *http.Client
+	authBase          string
+	apiBase           string
+	stepCodeLoginPath string
+	hostCall          func(string, []byte) ([]byte, error)
+	loginsMu          sync.Mutex
+	logins            map[string]*login
+	sessionsMu        sync.Mutex
+	sessions          map[string]dashboardSession
 }
 
 func NewPlugin(hostCall func(string, []byte) ([]byte, error)) *Plugin {
@@ -48,6 +51,7 @@ func NewPlugin(hostCall func(string, []byte) ([]byte, error)) *Plugin {
 		authBase: "https://platform.stepfun.com",
 		apiBase:  "https://api.stepfun.com/step_plan/v1",
 		logins:   make(map[string]*login),
+		sessions: make(map[string]dashboardSession),
 	}
 }
 
