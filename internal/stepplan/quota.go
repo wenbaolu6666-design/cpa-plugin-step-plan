@@ -3,15 +3,57 @@ package stepplan
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/wenbaolu6666-design/cpa-plugin-step-plan/internal/pluginabi"
 	"github.com/wenbaolu6666-design/cpa-plugin-step-plan/internal/pluginapi"
 )
+
+const (
+	creditGrantsPath     = "/api/step.openapi.devcenter.Dashboard/ListMyCreditGrants"
+	campaignStatusOK     = 1
+	grantStatusActive    = 2
+	grantStatusExhausted = 3
+)
+
+// cstZone 固定使用北京时间（UTC+8）格式化国内 Step Plan 到期日期，避免跨零点产生日期偏移且不依赖宿主机 tzdata。
+var cstZone = time.FixedZone("CST", 8*3600)
+
+type usageSnapshot struct {
+	Plan struct {
+		Name string `json:"name"`
+	} `json:"plan"`
+	Quota struct {
+		Buckets []struct {
+			Type      string      `json:"type"`
+			Total     json.Number `json:"total"`
+			Remaining json.Number `json:"remaining"`
+			ResetsAt  int64       `json:"resets_at_ms"`
+			ExpiresAt int64       `json:"expires_at_ms"`
+		} `json:"credit_buckets"`
+	} `json:"quota"`
+}
+
+type creditGrantsSnapshot struct {
+	Status int `json:"status"`
+	Total  *struct {
+		Total    json.Number `json:"credit_total"`
+		Residual json.Number `json:"credit_residual"`
+	} `json:"total"`
+	Grants []struct {
+		Status   int         `json:"status"`
+		Total    json.Number `json:"credit_total"`
+		Residual json.Number `json:"credit_residual"`
+		ExpireAt json.Number `json:"expire_at"`
+	} `json:"grants"`
+}
 
 func (p *Plugin) readPlanJSON(path, key string, out any) error {
 	ctx, cancel := context.WithTimeout(p.ctx, 8*time.Second)
@@ -37,6 +79,97 @@ func (p *Plugin) readPlanJSON(path, key string, out any) error {
 	return nil
 }
 
+// readDashboardJSON 请求阶跃开放平台 Connect-RPC 接口，用于拉取账号活动赠送额度。
+func (p *Plugin) readDashboardJSON(path, key string, out any) error {
+	ctx, cancel := context.WithTimeout(p.ctx, 8*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.authBase+path, strings.NewReader("{}"))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+key)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Connect-Protocol-Version", "1")
+	resp, err := p.client.Do(req)
+	if err != nil {
+		return pluginabi.NewError("upstream_transport", "Unable to reach Step Plan dashboard"+path, http.StatusBadGateway)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return upstreamError(resp.StatusCode, "Step Plan dashboard"+path)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxLoginResponse+1))
+	if err != nil || len(body) > maxLoginResponse || json.Unmarshal(body, out) != nil {
+		return fmt.Errorf("invalid Step Plan dashboard response for %s", path)
+	}
+	return nil
+}
+
+// parseCampaignBucket 对齐 StepCode 客户端逻辑：筛选生效中或期内已耗尽（status 2/3）的活动赠送包并汇总剩余比例与最晚到期日。
+func parseCampaignBucket(snapshot *creditGrantsSnapshot) (pluginapi.QuotaBucket, bool) {
+	var empty pluginapi.QuotaBucket
+	if snapshot == nil || snapshot.Status != campaignStatusOK {
+		return empty, false
+	}
+	var (
+		validCount   int
+		maxExpireSec int64
+		sumTotal     int64
+		sumRemaining int64
+	)
+	for _, grant := range snapshot.Grants {
+		if grant.Status != grantStatusActive && grant.Status != grantStatusExhausted {
+			continue
+		}
+		validCount++
+		if exp, err := strconv.ParseInt(grant.ExpireAt.String(), 10, 64); err == nil && exp > maxExpireSec {
+			maxExpireSec = exp
+		}
+		if gt, err := strconv.ParseInt(grant.Total.String(), 10, 64); err == nil && gt > 0 {
+			sumTotal += gt
+		}
+		if gr, err := strconv.ParseInt(grant.Residual.String(), 10, 64); err == nil && gr >= 0 {
+			sumRemaining += gr
+		}
+	}
+	if validCount == 0 {
+		return empty, false
+	}
+	total, remaining := sumTotal, sumRemaining
+	if snapshot.Total != nil {
+		tVal, errT := strconv.ParseInt(snapshot.Total.Total.String(), 10, 64)
+		rVal, errR := strconv.ParseInt(snapshot.Total.Residual.String(), 10, 64)
+		if errT != nil || errR != nil {
+			return empty, false
+		}
+		total, remaining = tVal, rVal
+	}
+	if total <= 0 || remaining < 0 {
+		return empty, false
+	}
+	desc := fmt.Sprintf("剩余 %d / %d 积分", remaining, total)
+	if maxExpireSec > 0 {
+		desc += " · 到期 " + time.Unix(maxExpireSec, 0).In(cstZone).Format("2006-01-02")
+	}
+	return pluginapi.QuotaBucket{
+		Window:            "活动额度",
+		RemainingFraction: min(float64(remaining)/float64(total), 1),
+		Description:       desc,
+	}, true
+}
+
+func bucketWindowLabel(bucketType string) string {
+	switch bucketType {
+	case "subscription":
+		return "订阅额度"
+	case "campaign":
+		return "活动额度"
+	default:
+		return "加油包"
+	}
+}
+
 func (p *Plugin) quotaForAuth(raw []byte) (pluginapi.QuotaFetchResponse, error) {
 	var req pluginapi.QuotaFetchRequest
 	var out pluginapi.QuotaFetchResponse
@@ -47,45 +180,60 @@ func (p *Plugin) quotaForAuth(raw []byte) (pluginapi.QuotaFetchResponse, error) 
 	if !requirePlanCredential(req.Provider, key) {
 		return out, pluginabi.NewError("unauthorized", "A Step Plan OAuth credential is required", http.StatusUnauthorized)
 	}
-	var snapshot struct {
-		Plan struct {
-			Name string `json:"name"`
-		} `json:"plan"`
-		Quota struct {
-			Buckets []struct {
-				Type      string      `json:"type"`
-				Total     json.Number `json:"total"`
-				Remaining json.Number `json:"remaining"`
-				ResetsAt  int64       `json:"resets_at_ms"`
-				ExpiresAt int64       `json:"expires_at_ms"`
-			} `json:"credit_buckets"`
-		} `json:"quota"`
+	var (
+		snapshot usageSnapshot
+		grants   creditGrantsSnapshot
+		errUsage error
+		errGrant error
+		wg       sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		errUsage = p.readPlanJSON("/usage", key, &snapshot)
+	}()
+	go func() {
+		defer wg.Done()
+		errGrant = p.readDashboardJSON(creditGrantsPath, key, &grants)
+	}()
+	wg.Wait()
+
+	var group pluginapi.QuotaGroup
+	hasCampaign := false
+	if errGrant == nil {
+		if row, ok := parseCampaignBucket(&grants); ok {
+			group.Buckets = append(group.Buckets, row)
+			hasCampaign = true
+		}
 	}
-	if err := p.readPlanJSON("/usage", key, &snapshot); err != nil {
-		return out, err
-	}
-	group := pluginapi.QuotaGroup{DisplayName: "Step Plan"}
-	for _, bucket := range snapshot.Quota.Buckets {
-		total, errTotal := strconv.ParseInt(bucket.Total.String(), 10, 64)
-		remaining, errRemaining := strconv.ParseInt(bucket.Remaining.String(), 10, 64)
-		if errTotal != nil || errRemaining != nil || total <= 0 || remaining < 0 {
-			continue
+	if errUsage != nil {
+		var abiErr *pluginabi.Error
+		if (errors.As(errUsage, &abiErr) && abiErr.StatusCode() == http.StatusUnauthorized) || !hasCampaign {
+			return out, errUsage
 		}
-		window := "附加积分"
-		if bucket.Type == "subscription" {
-			window = "套餐积分"
+	} else {
+		for _, bucket := range snapshot.Quota.Buckets {
+			if bucket.Type == "campaign" && hasCampaign {
+				continue
+			}
+			total, errTotal := strconv.ParseInt(bucket.Total.String(), 10, 64)
+			remaining, errRemaining := strconv.ParseInt(bucket.Remaining.String(), 10, 64)
+			if errTotal != nil || errRemaining != nil || total <= 0 || remaining < 0 {
+				continue
+			}
+			row := pluginapi.QuotaBucket{
+				Window:            bucketWindowLabel(bucket.Type),
+				RemainingFraction: min(float64(remaining)/float64(total), 1),
+				Description:       fmt.Sprintf("剩余 %d / %d 积分", remaining, total),
+			}
+			if bucket.ResetsAt > 0 {
+				row.ResetTime = time.UnixMilli(bucket.ResetsAt).UTC().Format(time.RFC3339)
+			}
+			if bucket.ExpiresAt > 0 {
+				row.Description += " · 到期 " + time.UnixMilli(bucket.ExpiresAt).In(cstZone).Format("2006-01-02")
+			}
+			group.Buckets = append(group.Buckets, row)
 		}
-		row := pluginapi.QuotaBucket{
-			Window: window, RemainingFraction: min(float64(remaining)/float64(total), 1),
-			Description: fmt.Sprintf("剩余 %d / %d 积分", remaining, total),
-		}
-		if bucket.ResetsAt > 0 {
-			row.ResetTime = time.UnixMilli(bucket.ResetsAt).UTC().Format(time.RFC3339)
-		}
-		if bucket.ExpiresAt > 0 {
-			row.Description += " · 到期 " + time.UnixMilli(bucket.ExpiresAt).UTC().Format("2006-01-02")
-		}
-		group.Buckets = append(group.Buckets, row)
 	}
 	if len(group.Buckets) == 0 {
 		return out, fmt.Errorf("Step Plan did not report a credit bucket")

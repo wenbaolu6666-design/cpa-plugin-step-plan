@@ -167,17 +167,33 @@ func marshal(t *testing.T, v any) []byte {
 
 func TestPlanQuotaShowsSubscriptionAndEmptyTopUp(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/step_plan/v1/usage" || r.Header.Get("Authorization") != "Bearer example-issued-key" {
-			t.Error("incorrect quota endpoint or credential")
+		switch r.URL.Path {
+		case "/step_plan/v1/usage":
+			if r.Method != http.MethodGet || r.Header.Get("Authorization") != "Bearer example-issued-key" {
+				t.Error("incorrect quota endpoint or credential")
+			}
+			// expires_at_ms = 1798218000000 -> 2026-12-25 17:00 UTC -> 2026-12-26 01:00 CST (UTC+8)
+			fmt.Fprint(w, `{"plan":{"name":"Token Plus"},"quota":{"credit_buckets":[
+				{"type":"subscription","total":"1600000000","remaining":"1200000000","resets_at_ms":1797695400000,"expires_at_ms":1798218000000},
+				{"type":"topup","total":1000,"remaining":0}
+			]}}`)
+		case creditGrantsPath:
+			if r.Method != http.MethodPost || r.Header.Get("Authorization") != "Bearer example-issued-key" || r.Header.Get("Connect-Protocol-Version") != "1" {
+				t.Error("incorrect campaign grants endpoint or headers")
+			}
+			// expire_at = 1796572799 -> 2026-12-06 23:59:59 CST (UTC+8)
+			fmt.Fprint(w, `{"status":1,"desc":"ok","total":{"credit_total":"200000000","credit_used":"0","credit_residual":"200000000"},"grants":[
+				{"series_code":"2026-1208","name":"200M","status":2,"credit_total":"200000000","credit_residual":"200000000","expire_at":"1796572799"},
+				{"series_code":"2026-old","name":"old","status":4,"credit_total":"100","credit_residual":"0","expire_at":"1999999999"}
+			]}`)
+		default:
+			http.NotFound(w, r)
 		}
-		fmt.Fprint(w, `{"plan":{"name":"Token Plus"},"quota":{"credit_buckets":[
-			{"type":"subscription","total":"1600000000","remaining":"1200000000","resets_at_ms":1797695400000},
-			{"type":"topup","total":1000,"remaining":0}
-		]}}`)
 	}))
 	defer server.Close()
 	p := NewPlugin(nil)
 	defer p.cancel()
+	p.authBase = server.URL
 	p.apiBase = server.URL + "/step_plan/v1"
 	data := marshal(t, pluginapi.QuotaFetchRequest{
 		Provider: ProviderID, Metadata: map[string]any{"api_key": "example-issued-key"},
@@ -186,8 +202,78 @@ func TestPlanQuotaShowsSubscriptionAndEmptyTopUp(t *testing.T) {
 	if err != nil || quota.Subscription == nil || quota.Subscription.Plan != "Token Plus" || len(quota.Groups) != 1 {
 		t.Fatalf("missing quota: %v", err)
 	}
-	rows := quota.Groups[0].Buckets
-	if len(rows) != 2 || rows[0].RemainingFraction != .75 || rows[0].ResetTime == "" || rows[1].RemainingFraction != 0 {
-		t.Fatalf("incorrect credit buckets: %+v", rows)
+	if quota.Groups[0].DisplayName != "" {
+		t.Fatalf("expected empty group DisplayName so bucket window renders cleanly, got %q", quota.Groups[0].DisplayName)
 	}
+	rows := quota.Groups[0].Buckets
+	if len(rows) != 3 {
+		t.Fatalf("expected 3 buckets (campaign, subscription, topup), got %+v", rows)
+	}
+	if rows[0].Window != "活动额度" || rows[0].RemainingFraction != 1 || !strings.Contains(rows[0].Description, "到期 2026-12-06") {
+		t.Fatalf("incorrect campaign bucket: %+v", rows[0])
+	}
+	if rows[1].Window != "订阅额度" || rows[1].RemainingFraction != .75 || rows[1].ResetTime == "" || !strings.Contains(rows[1].Description, "到期 2026-12-26") {
+		t.Fatalf("incorrect subscription bucket: %+v", rows[1])
+	}
+	if rows[2].Window != "加油包" || rows[2].RemainingFraction != 0 {
+		t.Fatalf("incorrect topup bucket: %+v", rows[2])
+	}
+}
+
+func TestPlanQuotaDegradesGracefullyAndSupportsCampaignOnly(t *testing.T) {
+	t.Run("campaign endpoint failure preserves subscription quota", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/step_plan/v1/usage" {
+				fmt.Fprint(w, `{"plan":{"name":"Token Plus"},"quota":{"credit_buckets":[
+					{"type":"subscription","total":"100","remaining":"50"}
+				]}}`)
+				return
+			}
+			w.WriteHeader(http.StatusBadGateway)
+		}))
+		defer server.Close()
+		p := NewPlugin(nil)
+		defer p.cancel()
+		p.authBase = server.URL
+		p.apiBase = server.URL + "/step_plan/v1"
+		data := marshal(t, pluginapi.QuotaFetchRequest{
+			Provider: ProviderID, Metadata: map[string]any{"api_key": "example-issued-key"},
+		})
+		quota, err := p.quotaForAuth(data)
+		if err != nil || len(quota.Groups) != 1 || len(quota.Groups[0].Buckets) != 1 || quota.Groups[0].Buckets[0].Window != "订阅额度" {
+			t.Fatalf("expected fallback subscription quota, got %+v, err=%v", quota, err)
+		}
+	})
+
+	t.Run("campaign-only account without paid subscription still reports campaign quota", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/step_plan/v1/usage" {
+				fmt.Fprint(w, `{"plan":{"name":""},"quota":{"credit_buckets":[]}}`)
+				return
+			}
+			if r.URL.Path == creditGrantsPath {
+				fmt.Fprint(w, `{"status":1,"total":{"credit_total":"50000000","credit_residual":"25000000"},"grants":[
+					{"status":2,"credit_total":"50000000","credit_residual":"25000000","expire_at":"1796572799"}
+				]}`)
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		defer server.Close()
+		p := NewPlugin(nil)
+		defer p.cancel()
+		p.authBase = server.URL
+		p.apiBase = server.URL + "/step_plan/v1"
+		data := marshal(t, pluginapi.QuotaFetchRequest{
+			Provider: ProviderID, Metadata: map[string]any{"api_key": "example-issued-key"},
+		})
+		quota, err := p.quotaForAuth(data)
+		if err != nil || len(quota.Groups) != 1 || len(quota.Groups[0].Buckets) != 1 {
+			t.Fatalf("expected campaign-only quota, got %+v, err=%v", quota, err)
+		}
+		got := quota.Groups[0].Buckets[0]
+		if got.Window != "活动额度" || got.RemainingFraction != 0.5 {
+			t.Fatalf("unexpected campaign-only bucket: %+v", got)
+		}
+	})
 }
