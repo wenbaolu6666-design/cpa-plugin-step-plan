@@ -248,10 +248,10 @@ func TestPlanQuotaShowsSubscriptionAndEmptyTopUp(t *testing.T) {
 	if len(rows) != 3 {
 		t.Fatalf("expected 3 buckets (campaign, subscription, topup), got %+v", rows)
 	}
-	if rows[0].Window != "活动额度" || rows[0].RemainingFraction != 1 || !strings.Contains(rows[0].Description, "到期 2026-12-06") {
+	if rows[0].Window != "活动额度（7天）" || rows[0].RemainingFraction != 1 || rows[0].ResetTime == "" || !strings.Contains(rows[0].Description, "到期 2026-12-06") {
 		t.Fatalf("incorrect campaign bucket: %+v", rows[0])
 	}
-	if rows[1].Window != "订阅额度" || rows[1].RemainingFraction != .75 || rows[1].ResetTime == "" || !strings.Contains(rows[1].Description, "到期 2026-12-26") {
+	if rows[1].Window != "月度订阅额度" || rows[1].RemainingFraction != .75 || rows[1].ResetTime == "" || !strings.Contains(rows[1].Description, "到期 2026-12-26") {
 		t.Fatalf("incorrect subscription bucket: %+v", rows[1])
 	}
 	if rows[2].Window != "加油包" || rows[2].RemainingFraction != 0 {
@@ -310,7 +310,7 @@ func TestPlanQuotaDegradesGracefullyAndSupportsCampaignOnly(t *testing.T) {
 			Provider: ProviderID, Metadata: map[string]any{"api_key": "example-issued-key"},
 		})
 		quota, err := p.quotaForAuth(data)
-		if err != nil || len(quota.Groups) != 1 || len(quota.Groups[0].Buckets) != 1 || quota.Groups[0].Buckets[0].Window != "订阅额度" {
+		if err != nil || len(quota.Groups) != 1 || len(quota.Groups[0].Buckets) != 1 || quota.Groups[0].Buckets[0].Window != "月度订阅额度" {
 			t.Fatalf("expected fallback subscription quota, got %+v, err=%v", quota, err)
 		}
 	})
@@ -343,7 +343,7 @@ func TestPlanQuotaDegradesGracefullyAndSupportsCampaignOnly(t *testing.T) {
 			t.Fatalf("expected campaign-only quota, got %+v, err=%v", quota, err)
 		}
 		got := quota.Groups[0].Buckets[0]
-		if got.Window != "活动额度" || got.RemainingFraction != 0.5 {
+		if !strings.HasPrefix(got.Window, "活动额度（") || got.RemainingFraction != 0.5 || got.ResetTime == "" {
 			t.Fatalf("unexpected campaign-only bucket: %+v", got)
 		}
 	})

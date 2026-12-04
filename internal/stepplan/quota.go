@@ -37,6 +37,12 @@ type usageSnapshot struct {
 		} `json:"subscription"`
 	} `json:"plan"`
 	Quota struct {
+		Windows []struct {
+			ID          string   `json:"id"`
+			Limited     bool     `json:"limited"`
+			UsedPercent *float64 `json:"used_percent"`
+			ResetsAt    int64    `json:"resets_at_ms"`
+		} `json:"windows"`
 		Buckets []struct {
 			Type      string      `json:"type"`
 			Total     json.Number `json:"total"`
@@ -154,13 +160,24 @@ func parseCampaignBucket(snapshot *creditGrantsSnapshot) (pluginapi.QuotaBucket,
 	if total <= 0 || remaining < 0 {
 		return empty, false
 	}
+	windowDays := 7
+	resetTime := ""
 	desc := fmt.Sprintf("剩余 %d / %d 积分", remaining, total)
 	if maxExpireSec > 0 {
+		if remSec := maxExpireSec - time.Now().Unix(); remSec > 7*86400 {
+			days := int((remSec + 86399) / 86400)
+			if days > 365 {
+				days = 365
+			}
+			windowDays = days
+		}
+		resetTime = time.Unix(maxExpireSec, 0).UTC().Format(time.RFC3339)
 		desc += " · 到期 " + time.Unix(maxExpireSec, 0).In(cstZone).Format("2006-01-02")
 	}
 	return pluginapi.QuotaBucket{
-		Window:            "活动额度",
+		Window:            fmt.Sprintf("活动额度（%d天）", windowDays),
 		RemainingFraction: min(float64(remaining)/float64(total), 1),
+		ResetTime:         resetTime,
 		Description:       desc,
 	}, true
 }
@@ -168,9 +185,9 @@ func parseCampaignBucket(snapshot *creditGrantsSnapshot) (pluginapi.QuotaBucket,
 func bucketWindowLabel(bucketType string) string {
 	switch bucketType {
 	case "subscription":
-		return "订阅额度"
+		return "月度订阅额度"
 	case "campaign":
-		return "活动额度"
+		return "活动额度（7天）"
 	default:
 		return "加油包"
 	}
@@ -244,6 +261,29 @@ func (p *Plugin) quotaForAuth(raw []byte) (pluginapi.QuotaFetchResponse, error) 
 			return out, errUsage
 		}
 	} else {
+		for _, w := range snapshot.Quota.Windows {
+			if !w.Limited || w.UsedPercent == nil {
+				continue
+			}
+			wLabel := ""
+			switch w.ID {
+			case "five_hour":
+				wLabel = "5 小时限额"
+			case "weekly":
+				wLabel = "周限额"
+			default:
+				continue
+			}
+			remFrac := max(0, min(1, (100.0-*w.UsedPercent)/100.0))
+			row := pluginapi.QuotaBucket{
+				Window:            wLabel,
+				RemainingFraction: remFrac,
+			}
+			if w.ResetsAt > 0 {
+				row.ResetTime = time.UnixMilli(w.ResetsAt).UTC().Format(time.RFC3339)
+			}
+			group.Buckets = append(group.Buckets, row)
+		}
 		for _, bucket := range snapshot.Quota.Buckets {
 			if bucket.Type == "campaign" && hasCampaign {
 				continue
