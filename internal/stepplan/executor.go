@@ -18,7 +18,14 @@ import (
 	"github.com/wenbaolu6666-design/cpa-plugin-step-plan/internal/pluginapi"
 )
 
-const maxResponseBytes = 16 << 20
+const (
+	maxResponseBytes = 16 << 20
+
+	// 响应 service_tier 渠道归因标识：供 CPA 内核写入 usage_events.response_service_tier，实现单卡三路独立窗口统计。
+	serviceTierCampaign     = "campaign"
+	serviceTierSubscription = "subscription"
+	serviceTierResearch     = "research"
+)
 
 type executionRequest struct {
 	pluginapi.ExecutorRequest
@@ -61,14 +68,14 @@ func (p *Plugin) execute(raw []byte, stream bool) (any, error) {
 	sessionID := extractCallerSessionID(in.Headers)
 	// 顶层执行预算设为 25 分钟，完整容纳 StepCode 官方 20 分钟高峰排队等待窗口与流式生成时长。
 	ctx, cancel := context.WithTimeout(p.ctx, 25*time.Minute)
-	response, err := p.openCompletion(ctx, targetBase, targetKey, rawBody, stream, isOfficialPlan, sessionID)
+	response, resolvedTier, err := p.openCompletion(ctx, targetBase, targetKey, rawBody, stream, isOfficialPlan, sessionID)
 	if err != nil {
 		cancel()
 		return nil, err
 	}
 	headers := responseHeaders(response.Header)
 	if stream {
-		go p.forwardStream(response.Body, cancel, in.StreamID)
+		go p.forwardStream(response.Body, cancel, in.StreamID, resolvedTier)
 		return struct {
 			Headers http.Header `json:"headers,omitempty"`
 		}{headers}, nil
@@ -79,7 +86,7 @@ func (p *Plugin) execute(raw []byte, stream bool) (any, error) {
 	if err != nil || len(data) > maxResponseBytes {
 		return nil, pluginabi.NewError("upstream_response", "Unable to read Step Plan response", http.StatusBadGateway)
 	}
-	return pluginapi.ExecutorResponse{Payload: data, Headers: headers}, nil
+	return pluginapi.ExecutorResponse{Payload: injectResponseServiceTier(data, resolvedTier), Headers: headers}, nil
 }
 
 func requestBody(raw []byte, model string, stream bool) ([]byte, error) {
@@ -112,29 +119,37 @@ func requestBody(raw []byte, model string, stream bool) ([]byte, error) {
 	return json.Marshal(body)
 }
 
-func (p *Plugin) openCompletion(ctx context.Context, apiBase, key string, body []byte, stream, isOfficialPlan bool, sessionID string) (*http.Response, error) {
+func (p *Plugin) openCompletion(ctx context.Context, apiBase, key string, body []byte, stream, isOfficialPlan bool, sessionID string) (*http.Response, string, error) {
 	endpointURL := strings.TrimRight(apiBase, "/") + "/chat/completions"
 
-	// 科研专属或自定义端点：直接发送纯净标准 OpenAI 请求头。
+	// 科研专属或自定义端点：直接发送纯净标准 OpenAI 请求头，并标记为 research 归因层。
 	if !isOfficialPlan {
-		return p.sendStandardCompletion(ctx, endpointURL, key, body, stream, false)
+		resp, err := p.sendStandardCompletion(ctx, endpointURL, key, body, stream, false)
+		if err != nil {
+			return nil, "", err
+		}
+		return resp, serviceTierResearch, nil
 	}
 
 	// 官方 Step Plan 通道：只要活动赠送额度尚未耗尽且尚未过期，一律走 StepCode 桌面活动与排队通道。
 	if p.shouldUseDesktopCampaignMode(ctx, key) {
 		resp, err := p.sendDesktopCampaignCompletion(ctx, apiBase, endpointURL, key, body, stream, sessionID)
 		if err == nil {
-			return resp, nil
+			return resp, serviceTierCampaign, nil
 		}
 		// 算力拥塞（upstream_capacity）、排队控制（queue_closed）、5xx 网络波动等场景严禁切走，仅在可能涉及配额/有效期变更的响应上做实时权威核验。
 		if !mayIndicateCampaignDepletion(err) || !p.confirmCampaignExhaustedOrExpired(ctx, key) {
-			return nil, err
+			return nil, "", err
 		}
 		// ListMyCreditGrants 已权威证实活动额度确已耗尽或过期，同轮无缝切换至正常套餐渠道完成本次请求。
 	}
 
-	// 活动额度已权威确认耗尽或已过期时，自动走正常套餐渠道（cli-proxy-api 请求头）。
-	return p.sendStandardCompletion(ctx, endpointURL, key, body, stream, true)
+	// 活动额度已权威确认耗尽或已过期时，自动走正常套餐渠道（cli-proxy-api 请求头），归因层标记为 subscription。
+	resp, err := p.sendStandardCompletion(ctx, endpointURL, key, body, stream, true)
+	if err != nil {
+		return nil, "", err
+	}
+	return resp, serviceTierSubscription, nil
 }
 
 // mayIndicateCampaignDepletion 过滤出可能由最后一笔活动积分耗尽或跨零点过期引起的上游拒绝，排除队列满员、算力限流与网关 5xx。
@@ -265,10 +280,66 @@ func newRandomUUID() string {
 	)
 }
 
-func (p *Plugin) forwardStream(body io.ReadCloser, cancel context.CancelFunc, id string) {
+// injectResponseServiceTier 在上游未返回非空 service_tier 时注入实际成交渠道标识，供 CPA 核心记录精确子池归因。
+func injectResponseServiceTier(payload []byte, tier string) []byte {
+	if tier == "" || len(payload) == 0 {
+		return payload
+	}
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(payload, &obj) != nil || obj == nil {
+		return payload
+	}
+	if rawTier, exists := obj["service_tier"]; exists {
+		var existing string
+		if json.Unmarshal(rawTier, &existing) == nil && strings.TrimSpace(existing) != "" {
+			return payload
+		}
+	}
+	encodedTier, err := json.Marshal(tier)
+	if err != nil {
+		return payload
+	}
+	obj["service_tier"] = encodedTier
+	updated, err := json.Marshal(obj)
+	if err != nil {
+		return payload
+	}
+	return updated
+}
+
+// injectSSEEventServiceTier 仅对首个 JSON 数据事件及携带 usage 的收尾事件注入 service_tier，中间流式增量零解析直通。
+func injectSSEEventServiceTier(eventBytes []byte, tier string) ([]byte, bool) {
+	if tier == "" || len(eventBytes) == 0 {
+		return eventBytes, false
+	}
+	lines := bytes.Split(eventBytes, []byte("\n"))
+	modified := false
+	for i, line := range lines {
+		trimmed := bytes.TrimSpace(line)
+		payload, ok := bytes.CutPrefix(trimmed, []byte("data:"))
+		if !ok {
+			continue
+		}
+		jsonPart := bytes.TrimSpace(payload)
+		if len(jsonPart) == 0 || jsonPart[0] != '{' {
+			continue
+		}
+		injected := injectResponseServiceTier(jsonPart, tier)
+		if !bytes.Equal(injected, jsonPart) {
+			lines[i] = append([]byte("data: "), injected...)
+			modified = true
+		}
+	}
+	if !modified {
+		return eventBytes, false
+	}
+	return bytes.Join(lines, []byte("\n")), true
+}
+
+func (p *Plugin) forwardStream(body io.ReadCloser, cancel context.CancelFunc, id, resolvedTier string) {
 	defer cancel()
 	defer body.Close()
-	err := streamEvents(body, func(chunk []byte) error {
+	err := streamEvents(body, resolvedTier, func(chunk []byte) error {
 		return p.call(pluginabi.MethodHostStreamEmit, map[string]any{"stream_id": id, "payload": chunk})
 	})
 	end := map[string]any{"stream_id": id}
@@ -279,20 +350,31 @@ func (p *Plugin) forwardStream(body io.ReadCloser, cancel context.CancelFunc, id
 	_ = p.call(pluginabi.MethodHostStreamClose, end)
 }
 
-func streamEvents(body io.Reader, emit func([]byte) error) error {
+func streamEvents(body io.Reader, resolvedTier string, emit func([]byte) error) error {
 	scanner := bufio.NewScanner(body)
 	scanner.Buffer(make([]byte, 32<<10), maxResponseBytes)
 	var (
 		event        bytes.Buffer
 		sawCompleted bool
+		taggedFirst  bool
 	)
 	flushEvent := func() error {
 		if event.Len() == 0 {
 			return nil
 		}
 		chunk := event.Bytes()
-		if bytes.Contains(chunk, []byte(`"usage":`)) || (bytes.Contains(chunk, []byte(`"finish_reason":`)) && !bytes.Contains(chunk, []byte(`"finish_reason":null`))) {
+		hasUsage := bytes.Contains(chunk, []byte(`"usage":`))
+		if hasUsage || (bytes.Contains(chunk, []byte(`"finish_reason":`)) && !bytes.Contains(chunk, []byte(`"finish_reason":null`))) {
 			sawCompleted = true
+		}
+		if resolvedTier != "" && (!taggedFirst || hasUsage) {
+			if updated, ok := injectSSEEventServiceTier(chunk, resolvedTier); ok {
+				taggedFirst = true
+				event.Reset()
+				event.Write(updated)
+			} else if bytes.Contains(chunk, []byte("data:")) {
+				taggedFirst = true
+			}
 		}
 		event.WriteByte('\n')
 		if err := emit(event.Bytes()); err != nil {

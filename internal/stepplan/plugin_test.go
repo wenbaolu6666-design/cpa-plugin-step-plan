@@ -143,17 +143,20 @@ func TestExecutorPreservesToolsAndEmitsNativeSSE(t *testing.T) {
 		StreamID: "stream-1",
 	})
 	got, err := p.execute(request, false)
-	if err != nil || !strings.Contains(string(got.(pluginapi.ExecutorResponse).Payload), `"prompt_tokens":7`) {
-		t.Fatalf("normal completion failed: %v", err)
+	if err != nil || !strings.Contains(string(got.(pluginapi.ExecutorResponse).Payload), `"prompt_tokens":7`) || !strings.Contains(string(got.(pluginapi.ExecutorResponse).Payload), `"service_tier":"campaign"`) {
+		t.Fatalf("normal completion failed or missing campaign tier: %v", err)
 	}
 	if _, err := p.execute(request, true); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{pluginabi.MethodHostStreamEmit + `:data: {"choices":[`, `"prompt_tokens":10`, pluginabi.MethodHostStreamClose + ":"} {
+	for _, want := range []string{pluginabi.MethodHostStreamEmit + `:data: {`, `"prompt_tokens":10`, pluginabi.MethodHostStreamClose + ":"} {
 		select {
 		case got := <-callbacks:
 			if !strings.Contains(got, want) || strings.Contains(got, "[DONE]") {
-				t.Fatalf("unexpected stream callback for %q", want)
+				t.Fatalf("unexpected stream callback %q for %q", got, want)
+			}
+			if strings.Contains(got, `"prompt_tokens":10`) && !strings.Contains(got, `"service_tier":"campaign"`) {
+				t.Fatalf("expected usage SSE frame to carry campaign service_tier, got %q", got)
 			}
 		case <-time.After(3 * time.Second):
 			t.Fatal("timed out waiting for CPA stream callback")
@@ -249,26 +252,23 @@ func TestPlanQuotaShowsSubscriptionAndEmptyTopUp(t *testing.T) {
 	if len(rows) != 3 {
 		t.Fatalf("expected 3 buckets (campaign, subscription, topup), got %+v", rows)
 	}
-	if rows[0].Window != "活动额度（7天）" || rows[0].RemainingFraction != 1 || rows[0].ResetTime == "" || !strings.Contains(rows[0].Description, "到期 2026-12-06") {
+	if rows[0].Window != "活动额度（7天）" || rows[0].RemainingFraction != 1 || rows[0].ResetTime == "" || !strings.Contains(rows[0].Description, "已用 0 · 剩余 2亿 / 2亿 积分 · 到期 2026-12-06") {
 		t.Fatalf("incorrect campaign bucket: %+v", rows[0])
 	}
-	if rows[1].Window != "月度订阅额度" || rows[1].RemainingFraction != .75 || rows[1].ResetTime == "" || !strings.Contains(rows[1].Description, "到期 2026-12-26") {
+	if rows[1].Window != "月度订阅额度" || rows[1].RemainingFraction != .75 || rows[1].ResetTime == "" || !strings.Contains(rows[1].Description, "已用 4亿 · 剩余 12亿 / 16亿 积分 · 有效期至 2026-12-26 19:53") {
 		t.Fatalf("incorrect subscription bucket: %+v", rows[1])
 	}
 	if rows[2].Window != "加油包" || rows[2].RemainingFraction != 0 {
 		t.Fatalf("incorrect topup bucket: %+v", rows[2])
 	}
-	if refreshCalls.Load() != 1 || len(quota.Summary) != 3 {
-		t.Fatalf("expected 3 summary metrics after token refresh, got refresh=%d summary=%+v", refreshCalls.Load(), quota.Summary)
+	if refreshCalls.Load() != 1 || len(quota.Summary) != 2 {
+		t.Fatalf("expected 2 currency summary metrics without expiry stub row, got refresh=%d summary=%+v", refreshCalls.Load(), quota.Summary)
 	}
 	if quota.Summary[0].Label != "开放平台现金余额" || quota.Summary[0].Value != 99.87 || quota.Summary[0].Currency != "CNY" {
 		t.Fatalf("unexpected balance metric: %+v", quota.Summary[0])
 	}
 	if quota.Summary[1].Label != "累计消费" || quota.Summary[1].Value != 3.13 || quota.Summary[1].Currency != "CNY" {
 		t.Fatalf("unexpected cost metric: %+v", quota.Summary[1])
-	}
-	if quota.Summary[2].Label != "Plus 有效期至 2026-12-26 19:53" || quota.Summary[2].Value != 100 {
-		t.Fatalf("unexpected expiry metric: %+v", quota.Summary[2])
 	}
 }
 
@@ -462,14 +462,14 @@ func TestCustomResearchEndpointCatalogExecutionAndQuota(t *testing.T) {
 		t.Fatalf("unexpected research quota response: %+v, err=%v", quota, err)
 	}
 	row := quota.Groups[0].Buckets[0]
-	if row.Window != "月度科研专属额度" || row.RemainingFraction != 1 || row.ResetTime == "" ||
-		!strings.Contains(row.Description, "剩余 ¥1000.00 / ¥1000.00") ||
-		!strings.Contains(row.Description, "到期 2027-01-05") ||
+	if row.Window != "科研专属额度" || row.RemainingFraction != 1 || row.ResetTime == "" ||
+		!strings.Contains(row.Description, "已用 ¥0.00 · 剩余 ¥1000.00 / ¥1000.00") ||
+		!strings.Contains(row.Description, "有效期至 2027-01-05 22:54") ||
 		!strings.Contains(row.Description, "待首次调用激活") {
 		t.Fatalf("unexpected research quota bucket: %+v", row)
 	}
-	if len(quota.Summary) != 1 || quota.Summary[0].Label != "科研额度有效期至 2027-01-05 22:54" {
-		t.Fatalf("unexpected research quota summary: %+v", quota.Summary)
+	if len(quota.Summary) != 0 {
+		t.Fatalf("expected no duplicate expiry stub row in research quota summary, got: %+v", quota.Summary)
 	}
 
 	// 验证 unlimited 模式分支。
@@ -527,7 +527,7 @@ func TestSingleCardMergedResearchViaPluginConfig(t *testing.T) {
 			w.Header().Set("Content-Type", "application/json")
 			fmt.Fprint(w, `{"choices":[{"message":{"content":"from-research"}}]}`)
 		case defaultDeskCostPath:
-			fmt.Fprint(w, `{"code":200,"data":{"usage_summary":{"unlimited":false,"used":10,"total":1000,"cost_currency":"CNY","total_calls":2}}}`)
+			fmt.Fprint(w, `{"code":200,"data":{"usage_summary":{"unlimited":false,"used":1.9929,"total":1000,"cost_currency":"CNY","reset_cycle":"none","period_key":"total","total_calls":8,"total_tokens":244013},"budget_pool_usages":[{"pool_name":"StepThesis","binding_enabled":true,"total_quota":1000,"binding_quota_limit":1000,"remaining_quota":998.0071,"used":1.9929,"cost_currency":"CNY","reset_cycle":"none","period_key":"total","total_calls":8}]}}`)
 		default:
 			http.NotFound(w, r)
 		}
@@ -563,23 +563,32 @@ func TestSingleCardMergedResearchViaPluginConfig(t *testing.T) {
 		t.Fatalf("expected merged [step-5, step-5-research] on single card, got %+v, err=%v", models.Models, err)
 	}
 
-	// 同一张卡片分别调用两个模型，验证精准分流到各自端点。
-	for _, tc := range []string{"step-plan/step-5", "step-plan/step-5-research"} {
-		if _, err := p.execute(marshal(t, executionRequest{
-			ExecutorRequest: pluginapi.ExecutorRequest{
-				Model: tc, AuthProvider: ProviderID,
-				AuthMetadata: map[string]any{"api_key": "sub-key"},
-				Payload:      []byte(`{"messages":[{"role":"user","content":"hi"}]}`),
-			},
-		}), false); err != nil {
-			t.Fatalf("execute %s failed: %v", tc, err)
-		}
+	// 同一张卡片分别调用两个模型，验证精准分流到各自端点并携带独立 service_tier 归因标识。
+	subResp, err := p.execute(marshal(t, executionRequest{
+		ExecutorRequest: pluginapi.ExecutorRequest{
+			Model: "step-plan/step-5", AuthProvider: ProviderID,
+			AuthMetadata: map[string]any{"api_key": "sub-key"},
+			Payload:      []byte(`{"messages":[{"role":"user","content":"hi"}]}`),
+		},
+	}), false)
+	if err != nil || !strings.Contains(string(subResp.(pluginapi.ExecutorResponse).Payload), `"service_tier":"campaign"`) {
+		t.Fatalf("execute step-5 failed or missing campaign service_tier: %v", err)
+	}
+	resResp, err := p.execute(marshal(t, executionRequest{
+		ExecutorRequest: pluginapi.ExecutorRequest{
+			Model: "step-plan/step-5-research", AuthProvider: ProviderID,
+			AuthMetadata: map[string]any{"api_key": "sub-key"},
+			Payload:      []byte(`{"messages":[{"role":"user","content":"hi"}]}`),
+		},
+	}), false)
+	if err != nil || !strings.Contains(string(resResp.(pluginapi.ExecutorResponse).Payload), `"service_tier":"research"`) {
+		t.Fatalf("execute step-5-research failed or missing research service_tier: %v", err)
 	}
 	if hitSub.Load() != 1 || hitResearch.Load() != 1 {
 		t.Fatalf("expected 1 sub hit and 1 research hit, got sub=%d research=%d", hitSub.Load(), hitResearch.Load())
 	}
 
-	// 验证单张卡片同时返回 3 条并排进度条（活动额度、月度订阅额度、月度科研专属额度）。
+	// 验证单张卡片同时返回 3 条并排进度条（活动额度、月度订阅额度、科研专属额度），且已扣费 0.2% 钳制为 0.99 不误报 100%。
 	quota, err := p.quotaForAuth(marshal(t, pluginapi.QuotaFetchRequest{
 		AuthID: "single-card", Provider: ProviderID, Metadata: map[string]any{"api_key": "sub-key"},
 	}))
@@ -587,8 +596,11 @@ func TestSingleCardMergedResearchViaPluginConfig(t *testing.T) {
 		t.Fatalf("expected 3 buckets on single card, got %+v, err=%v", quota, err)
 	}
 	b := quota.Groups[0].Buckets
-	if !strings.HasPrefix(b[0].Window, "活动额度（") || b[1].Window != "月度订阅额度" || b[2].Window != "月度科研专属额度" {
+	if !strings.HasPrefix(b[0].Window, "活动额度（") || b[1].Window != "月度订阅额度" || b[2].Window != "科研专属额度" {
 		t.Fatalf("unexpected bucket windows: %+v", b)
+	}
+	if b[2].RemainingFraction != 0.99 || !strings.Contains(b[2].Description, "已用 ¥1.99（244K tok · 8 次） · 剩余 ¥998.01 / ¥1000.00") {
+		t.Fatalf("unexpected research bucket clamping or description: %+v", b[2])
 	}
 }
 
@@ -800,8 +812,8 @@ func TestCampaignMaximizeQueueAndStrictFallbackOnlyWhenExhaustedOrExpired(t *tes
 	desktopErrTyp.Store(4)
 	desktopBefore := desktopCalls.Load()
 	gotFallback, err := p.execute(req, false)
-	if err != nil || normalCalls.Load() != 1 || !strings.Contains(string(gotFallback.(pluginapi.ExecutorResponse).Payload), "normal-plan-ok") {
-		t.Fatalf("expected seamless same-turn switch to normal channel when exhausted, normal=%d err=%v", normalCalls.Load(), err)
+	if err != nil || normalCalls.Load() != 1 || !strings.Contains(string(gotFallback.(pluginapi.ExecutorResponse).Payload), "normal-plan-ok") || !strings.Contains(string(gotFallback.(pluginapi.ExecutorResponse).Payload), `"service_tier":"subscription"`) {
+		t.Fatalf("expected seamless same-turn switch to normal channel with subscription tier when exhausted, normal=%d err=%v", normalCalls.Load(), err)
 	}
 	desktopAfterExhaust := desktopCalls.Load()
 	if desktopAfterExhaust != desktopBefore+1 {

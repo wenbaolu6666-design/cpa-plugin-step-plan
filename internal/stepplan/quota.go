@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -58,6 +59,7 @@ type creditGrantsSnapshot struct {
 	ServerTime json.Number `json:"server_time"`
 	Total      *struct {
 		Total    json.Number `json:"credit_total"`
+		Used     json.Number `json:"credit_used"`
 		Residual json.Number `json:"credit_residual"`
 	} `json:"total"`
 	Grants []struct {
@@ -121,15 +123,17 @@ type deskCostEnvelope struct {
 			Unlimited   bool        `json:"unlimited"`
 			Currency    string      `json:"cost_currency"`
 			TotalCalls  int64       `json:"total_calls"`
+			TotalTokens int64       `json:"total_tokens"`
 		} `json:"usages"`
 		UsageSummary *struct {
-			ResetCycle string      `json:"reset_cycle"`
-			PeriodKey  string      `json:"period_key"`
-			Used       json.Number `json:"used"`
-			Total      json.Number `json:"total"`
-			Unlimited  bool        `json:"unlimited"`
-			Currency   string      `json:"cost_currency"`
-			TotalCalls int64       `json:"total_calls"`
+			ResetCycle  string      `json:"reset_cycle"`
+			PeriodKey   string      `json:"period_key"`
+			Used        json.Number `json:"used"`
+			Total       json.Number `json:"total"`
+			Unlimited   bool        `json:"unlimited"`
+			Currency    string      `json:"cost_currency"`
+			TotalCalls  int64       `json:"total_calls"`
+			TotalTokens int64       `json:"total_tokens"`
 		} `json:"usage_summary"`
 		BudgetPools []struct {
 			PoolName         string      `json:"pool_name"`
@@ -143,6 +147,7 @@ type deskCostEnvelope struct {
 			ResetCycle       string      `json:"reset_cycle"`
 			PeriodKey        string      `json:"period_key"`
 			TotalCalls       int64       `json:"total_calls"`
+			TotalTokens      int64       `json:"total_tokens"`
 		} `json:"budget_pool_usages"`
 	} `json:"data"`
 }
@@ -234,6 +239,7 @@ func parseCampaignBucket(snapshot *creditGrantsSnapshot) (pluginapi.QuotaBucket,
 		return empty, false
 	}
 	total, remaining := sumTotal, sumRemaining
+	var explicitUsed int64 = -1
 	if snapshot.Total != nil {
 		tVal, errT := strconv.ParseInt(snapshot.Total.Total.String(), 10, 64)
 		rVal, errR := strconv.ParseInt(snapshot.Total.Residual.String(), 10, 64)
@@ -241,13 +247,20 @@ func parseCampaignBucket(snapshot *creditGrantsSnapshot) (pluginapi.QuotaBucket,
 			return empty, false
 		}
 		total, remaining = tVal, rVal
+		if uVal, errU := strconv.ParseInt(strings.TrimSpace(snapshot.Total.Used.String()), 10, 64); errU == nil && uVal >= 0 {
+			explicitUsed = uVal
+		}
 	}
 	if total <= 0 || remaining < 0 {
 		return empty, false
 	}
+	used := max(total-remaining, 0)
+	if explicitUsed >= 0 {
+		used = explicitUsed
+	}
 	windowDays := 7
 	resetTime := ""
-	desc := fmt.Sprintf("剩余 %d / %d 积分", remaining, total)
+	desc := fmt.Sprintf("已用 %s · 剩余 %s / %s 积分", formatCredits(used), formatRemainingCredits(remaining, total), formatCredits(total))
 	if maxExpireSec > 0 {
 		if remSec := maxExpireSec - time.Now().Unix(); remSec > 7*86400 {
 			days := int((remSec + 86399) / 86400)
@@ -261,7 +274,7 @@ func parseCampaignBucket(snapshot *creditGrantsSnapshot) (pluginapi.QuotaBucket,
 	}
 	return pluginapi.QuotaBucket{
 		Window:            fmt.Sprintf("活动额度（%d天）", windowDays),
-		RemainingFraction: min(float64(remaining)/float64(total), 1),
+		RemainingFraction: clampQuotaFraction(float64(remaining), float64(total), used > 0),
 		ResetTime:         resetTime,
 		Description:       desc,
 	}, true
@@ -312,7 +325,6 @@ func (p *Plugin) quotaForAuth(raw []byte) (pluginapi.QuotaFetchResponse, error) 
 		grants         creditGrantsSnapshot
 		balance        *accountBalanceSnapshot
 		researchBucket pluginapi.QuotaBucket
-		researchExpiry string
 		hasResearchRow bool
 		errUsage       error
 		errGrant       error
@@ -338,9 +350,8 @@ func (p *Plugin) quotaForAuth(raw []byte) (pluginapi.QuotaFetchResponse, error) 
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if b, _, expLabel, errR := p.fetchCustomDeskBucket(rcfg.QuotaURL, rcfg.APIKey, rcfg.ExpiresAt); errR == nil {
+			if b, _, errR := p.fetchCustomDeskBucket(rcfg.QuotaURL, rcfg.APIKey, rcfg.ExpiresAt); errR == nil {
 				researchBucket = b
-				researchExpiry = expLabel
 				hasResearchRow = true
 			}
 		}()
@@ -368,6 +379,10 @@ func (p *Plugin) quotaForAuth(raw []byte) (pluginapi.QuotaFetchResponse, error) 
 			return out, errUsage
 		}
 	} else {
+		planExpStr := ""
+		if snapshot.Plan.Subscription != nil && snapshot.Plan.Subscription.ExpiresAt > 0 {
+			planExpStr = time.UnixMilli(snapshot.Plan.Subscription.ExpiresAt).In(cstZone).Format("2006-01-02 15:04")
+		}
 		for _, w := range snapshot.Quota.Windows {
 			if !w.Limited || w.UsedPercent == nil {
 				continue
@@ -400,15 +415,18 @@ func (p *Plugin) quotaForAuth(raw []byte) (pluginapi.QuotaFetchResponse, error) 
 			if errTotal != nil || errRemaining != nil || total <= 0 || remaining < 0 {
 				continue
 			}
+			used := max(total-remaining, 0)
 			row := pluginapi.QuotaBucket{
 				Window:            bucketWindowLabel(bucket.Type),
-				RemainingFraction: min(float64(remaining)/float64(total), 1),
-				Description:       fmt.Sprintf("剩余 %d / %d 积分", remaining, total),
+				RemainingFraction: clampQuotaFraction(float64(remaining), float64(total), used > 0),
+				Description:       fmt.Sprintf("已用 %s · 剩余 %s / %s 积分", formatCredits(used), formatRemainingCredits(remaining, total), formatCredits(total)),
 			}
 			if bucket.ResetsAt > 0 {
 				row.ResetTime = time.UnixMilli(bucket.ResetsAt).UTC().Format(time.RFC3339)
 			}
-			if bucket.ExpiresAt > 0 {
+			if bucket.Type == "subscription" && planExpStr != "" {
+				row.Description += " · 有效期至 " + planExpStr
+			} else if bucket.ExpiresAt > 0 {
 				row.Description += " · 到期 " + time.UnixMilli(bucket.ExpiresAt).In(cstZone).Format("2006-01-02")
 			}
 			group.Buckets = append(group.Buckets, row)
@@ -444,80 +462,50 @@ func (p *Plugin) quotaForAuth(raw []byte) (pluginapi.QuotaFetchResponse, error) 
 			})
 		}
 	}
-	if snapshot.Plan.Subscription != nil && snapshot.Plan.Subscription.ExpiresAt > 0 {
-		expStr := time.UnixMilli(snapshot.Plan.Subscription.ExpiresAt).In(cstZone).Format("2006-01-02 15:04")
-		prefix := "套餐有效期至 "
-		if strings.Contains(strings.ToLower(snapshot.Plan.Name), "plus") {
-			prefix = "Plus 有效期至 "
-		}
-		out.Summary = append(out.Summary, pluginapi.QuotaMetric{
-			Key:    "plan_expiry",
-			Label:  prefix + expStr,
-			Value:  100,
-			Unit:   "%",
-			Format: "number",
-		})
-	}
-	if researchExpiry != "" {
-		out.Summary = append(out.Summary, pluginapi.QuotaMetric{
-			Key:    "research_expiry",
-			Label:  researchExpiry,
-			Value:  100,
-			Unit:   "%",
-			Format: "number",
-		})
-	}
 	return out, nil
 }
 
 // quotaForCustomDesk 查询并解析独立科研凭据的预算池额度。
 func (p *Plugin) quotaForCustomDesk(opts credentialOptions, key string) (pluginapi.QuotaFetchResponse, error) {
 	var out pluginapi.QuotaFetchResponse
-	bucket, displayPlan, expLabel, err := p.fetchCustomDeskBucket(opts.QuotaURL, key, opts.ExpiresAt)
+	bucket, displayPlan, err := p.fetchCustomDeskBucket(opts.QuotaURL, key, opts.ExpiresAt)
 	if err != nil {
 		return out, err
 	}
 	out.Groups = []pluginapi.QuotaGroup{{Buckets: []pluginapi.QuotaBucket{bucket}}}
 	out.Subscription = &pluginapi.QuotaSubscription{Plan: displayPlan}
-	if expLabel != "" {
-		out.Summary = append(out.Summary, pluginapi.QuotaMetric{
-			Key:    "plan_expiry",
-			Label:  expLabel,
-			Value:  100,
-			Unit:   "%",
-			Format: "number",
-		})
-	}
 	return out, nil
 }
 
-// fetchCustomDeskBucket 请求并构造科研专属预算池的进度条桶、套餐显示名与到期汇总文案。
-func (p *Plugin) fetchCustomDeskBucket(quotaURL, key string, expiresAt time.Time) (pluginapi.QuotaBucket, string, string, error) {
+// fetchCustomDeskBucket 请求并构造科研专属预算池的进度条桶与套餐显示名。
+func (p *Plugin) fetchCustomDeskBucket(quotaURL, key string, expiresAt time.Time) (pluginapi.QuotaBucket, string, error) {
 	var (
 		empty    pluginapi.QuotaBucket
 		envelope deskCostEnvelope
 	)
 	if err := p.readURLJSON(quotaURL, key, &envelope); err != nil {
-		return empty, "", "", err
+		return empty, "", err
 	}
 	if (envelope.Code != 0 && envelope.Code != http.StatusOK) || envelope.Data == nil {
 		msg := strings.TrimSpace(envelope.Msg)
 		if msg == "" {
 			msg = "missing quota data"
 		}
-		return empty, "", "", fmt.Errorf("Step Plan quota response invalid: %s", msg)
+		return empty, "", fmt.Errorf("Step Plan quota response invalid: %s", msg)
 	}
 
 	var (
-		planName   string
-		resetCycle string
-		periodKey  string
-		currency   = "CNY"
-		unlimited  bool
-		total      float64
-		used       float64
-		hasQuota   bool
-		totalCalls int64
+		planName      string
+		resetCycle    string
+		periodKey     string
+		currency      = "CNY"
+		unlimited     bool
+		total         float64
+		used          float64
+		poolRemaining = -1.0
+		hasQuota      bool
+		totalCalls    int64
+		totalTokens   int64
 	)
 
 	if s := envelope.Data.UsageSummary; s != nil {
@@ -533,6 +521,7 @@ func (p *Plugin) fetchCustomDeskBucket(quotaURL, key string, expiresAt time.Time
 			hasQuota = true
 		}
 		totalCalls = s.TotalCalls
+		totalTokens = s.TotalTokens
 	}
 
 	for _, pool := range envelope.Data.BudgetPools {
@@ -556,6 +545,9 @@ func (p *Plugin) fetchCustomDeskBucket(quotaURL, key string, expiresAt time.Time
 				used = uVal
 			}
 		}
+		if rVal, err := strconv.ParseFloat(strings.TrimSpace(pool.RemainingQuota.String()), 64); err == nil && rVal >= 0 {
+			poolRemaining = rVal
+		}
 		if resetCycle == "" {
 			resetCycle = strings.TrimSpace(pool.ResetCycle)
 		}
@@ -568,14 +560,22 @@ func (p *Plugin) fetchCustomDeskBucket(quotaURL, key string, expiresAt time.Time
 		if totalCalls == 0 && pool.TotalCalls > 0 {
 			totalCalls = pool.TotalCalls
 		}
+		if totalTokens == 0 && pool.TotalTokens > 0 {
+			totalTokens = pool.TotalTokens
+		}
 		break
 	}
 
-	if planName == "" && len(envelope.Data.Usages) > 0 {
-		planName = strings.TrimSpace(envelope.Data.Usages[0].ChannelName)
+	if len(envelope.Data.Usages) > 0 {
+		if planName == "" {
+			planName = strings.TrimSpace(envelope.Data.Usages[0].ChannelName)
+		}
+		if totalTokens == 0 && envelope.Data.Usages[0].TotalTokens > 0 {
+			totalTokens = envelope.Data.Usages[0].TotalTokens
+		}
 	}
 	if !unlimited && (!hasQuota || total <= 0) {
-		return empty, "", "", fmt.Errorf("Step Plan custom quota did not report a valid limit")
+		return empty, "", fmt.Errorf("Step Plan custom quota did not report a valid limit")
 	}
 	if used < 0 {
 		used = 0
@@ -588,7 +588,7 @@ func (p *Plugin) fetchCustomDeskBucket(quotaURL, key string, expiresAt time.Time
 	if unlimited {
 		desc := fmt.Sprintf("已用 %s（不限额）", formatCurrencyAmount(used, currency))
 		if expiryDisplay != "" {
-			desc += " · 到期 " + expiryDisplay
+			desc += " · " + expiryDisplay
 		}
 		bucket = pluginapi.QuotaBucket{
 			Window:            windowLabel,
@@ -598,16 +598,23 @@ func (p *Plugin) fetchCustomDeskBucket(quotaURL, key string, expiresAt time.Time
 		}
 	} else {
 		remaining := max(total-used, 0)
-		desc := fmt.Sprintf("剩余 %s / %s", formatCurrencyAmount(remaining, currency), formatCurrencyAmount(total, currency))
+		if poolRemaining >= 0 && poolRemaining <= total {
+			remaining = poolRemaining
+		}
+		usedSummary := fmt.Sprintf("已用 %s", formatCurrencyAmount(used, currency))
+		if detailMeta := formatDeskUsageMeta(totalTokens, totalCalls); detailMeta != "" && (used > 0 || totalCalls > 0) {
+			usedSummary += fmt.Sprintf("（%s）", detailMeta)
+		}
+		desc := fmt.Sprintf("%s · 剩余 %s / %s", usedSummary, formatRemainingCurrency(remaining, total, used > 0, currency), formatCurrencyAmount(total, currency))
 		if expiryDisplay != "" {
-			desc += " · 到期 " + expiryDisplay
+			desc += " · " + expiryDisplay
 		}
 		if totalCalls == 0 && used == 0 {
 			desc += " · 待首次调用激活"
 		}
 		bucket = pluginapi.QuotaBucket{
 			Window:            windowLabel,
-			RemainingFraction: min(max(remaining/total, 0), 1),
+			RemainingFraction: clampQuotaFraction(remaining, total, used > 0),
 			ResetTime:         resetTime,
 			Description:       desc,
 		}
@@ -621,11 +628,7 @@ func (p *Plugin) fetchCustomDeskBucket(quotaURL, key string, expiresAt time.Time
 			displayPlan = planName
 		}
 	}
-	expiryLabel := ""
-	if !expiresAt.IsZero() {
-		expiryLabel = "科研额度有效期至 " + expiresAt.In(cstZone).Format("2006-01-02 15:04")
-	}
-	return bucket, displayPlan, expiryLabel, nil
+	return bucket, displayPlan, nil
 }
 
 func deskQuotaWindowLabel(resetCycle, periodKey string) string {
@@ -634,26 +637,127 @@ func deskQuotaWindowLabel(resetCycle, periodKey string) string {
 		return "每日科研专属额度"
 	case "weekly", "week":
 		return "每周科研专属额度"
+	case "monthly", "month":
+		return "月度科研专属额度"
 	default:
 		if len(periodKey) == 10 && periodKey[4] == '-' && periodKey[7] == '-' {
 			return "每日科研专属额度"
 		}
-		return "月度科研专属额度"
+		if len(periodKey) == 7 && periodKey[4] == '-' {
+			return "月度科研专属额度"
+		}
+		// 总额预算池（如 reset_cycle="none", period_key="total"）不加周期前缀，由客户端按总额池窗口模式统计并展示三大卡片。
+		return "科研专属额度"
 	}
 }
 
-func resolveDeskResetAndExpiry(configuredExpiry time.Time, periodKey string) (resetRFC3339, expiryDate string) {
+func resolveDeskResetAndExpiry(configuredExpiry time.Time, periodKey string) (resetRFC3339, expiryClause string) {
 	if !configuredExpiry.IsZero() {
-		return configuredExpiry.UTC().Format(time.RFC3339), configuredExpiry.In(cstZone).Format("2006-01-02")
+		inCST := configuredExpiry.In(cstZone)
+		if inCST.Hour() == 0 && inCST.Minute() == 0 && inCST.Second() == 0 {
+			return configuredExpiry.UTC().Format(time.RFC3339), "到期 " + inCST.Format("2006-01-02")
+		}
+		return configuredExpiry.UTC().Format(time.RFC3339), "有效期至 " + inCST.Format("2006-01-02 15:04")
 	}
 	// 当 period_key 形如 "2026-12" 时自动锚定到下月 1 日 00:00（UTC+8）。
 	if len(periodKey) == 7 && periodKey[4] == '-' {
 		if t, err := time.ParseInLocation("2006-01", periodKey, cstZone); err == nil {
 			nextMonth := t.AddDate(0, 1, 0)
-			return nextMonth.UTC().Format(time.RFC3339), nextMonth.Add(-time.Second).In(cstZone).Format("2006-01-02")
+			return nextMonth.UTC().Format(time.RFC3339), "到期 " + nextMonth.Add(-time.Second).In(cstZone).Format("2006-01-02")
 		}
 	}
 	return "", ""
+}
+
+// clampQuotaFraction 钳制剩余比例，避免产生实际扣减后仍被前端四舍五入显示为 100%，或仍有余额时被显示为 0%。
+func clampQuotaFraction(remaining, total float64, hasUsed bool) float64 {
+	if total <= 0 || remaining <= 0 {
+		return 0
+	}
+	frac := min(max(remaining/total, 0), 1)
+	if hasUsed && remaining < total && frac > 0.99 {
+		return 0.99
+	}
+	if remaining > 0 && frac < 0.01 {
+		return 0.01
+	}
+	return frac
+}
+
+// formatCredits 将大额积分格式化为易读的「亿 / 万」中文单位，小额积分保持精确整数。
+func formatCredits(v int64) string {
+	if v < 0 {
+		v = 0
+	}
+	if v >= 100_000_000 {
+		return trimTrailingFloatZeros(fmt.Sprintf("%.2f", float64(v)/1e8)) + "亿"
+	}
+	if v >= 10_000 {
+		return trimTrailingFloatZeros(fmt.Sprintf("%.2f", float64(v)/1e4)) + "万"
+	}
+	return strconv.FormatInt(v, 10)
+}
+
+func formatRemainingCredits(remaining, total int64) string {
+	if remaining <= 0 {
+		return "0"
+	}
+	formatted := formatCredits(remaining)
+	if remaining < total && formatted == formatCredits(total) {
+		if remaining >= 100_000_000 {
+			floored := math.Floor((float64(remaining)/1e8)*100) / 100
+			return trimTrailingFloatZeros(fmt.Sprintf("%.2f", floored)) + "亿"
+		}
+		if remaining >= 10_000 {
+			floored := math.Floor((float64(remaining)/1e4)*100) / 100
+			return trimTrailingFloatZeros(fmt.Sprintf("%.2f", floored)) + "万"
+		}
+	}
+	return formatted
+}
+
+func trimTrailingFloatZeros(s string) string {
+	if !strings.Contains(s, ".") {
+		return s
+	}
+	s = strings.TrimRight(s, "0")
+	return strings.TrimRight(s, ".")
+}
+
+func formatDeskUsageMeta(tokens, calls int64) string {
+	var parts []string
+	if tokens > 0 {
+		parts = append(parts, formatCompactTokenLabel(tokens))
+	}
+	if calls > 0 {
+		parts = append(parts, fmt.Sprintf("%d 次", calls))
+	}
+	return strings.Join(parts, " · ")
+}
+
+func formatCompactTokenLabel(tokens int64) string {
+	switch {
+	case tokens >= 1_000_000_000:
+		return trimTrailingFloatZeros(fmt.Sprintf("%.1f", float64(tokens)/1e9)) + "B tok"
+	case tokens >= 1_000_000:
+		return trimTrailingFloatZeros(fmt.Sprintf("%.1f", float64(tokens)/1e6)) + "M tok"
+	case tokens >= 1_000:
+		return trimTrailingFloatZeros(fmt.Sprintf("%.1f", float64(tokens)/1e3)) + "K tok"
+	default:
+		return fmt.Sprintf("%d tok", tokens)
+	}
+}
+
+func formatRemainingCurrency(remaining, total float64, hasUsed bool, currency string) string {
+	formatted := formatCurrencyAmount(remaining, currency)
+	if hasUsed && remaining < total && formatted == formatCurrencyAmount(total, currency) && remaining >= 0.01 {
+		floored := math.Floor(remaining*100) / 100
+		if floored >= total {
+			floored = max(total-0.01, 0)
+		}
+		return formatCurrencyAmount(floored, currency)
+	}
+	return formatted
 }
 
 func formatCurrencyAmount(val float64, currency string) string {
