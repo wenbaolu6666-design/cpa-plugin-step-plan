@@ -87,8 +87,9 @@ func TestBrowserLoginProducesOnlyPlanCredential(t *testing.T) {
 func TestExecutorPreservesToolsAndEmitsNativeSSE(t *testing.T) {
 	callbacks := make(chan string, 8)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/step_plan/v1/chat/completions" || r.Header.Get("Authorization") != "Bearer example-issued-key" || r.Header.Get("X-Step-Client") != clientName {
-			t.Error("incorrect model endpoint or authentication")
+		if r.URL.Path != "/step_plan/v1/chat/completions" || r.Header.Get("Authorization") != "Bearer example-issued-key" ||
+			r.Header.Get("X-Step-Client") != stepDesktopClientName || r.Header.Get("X-Step-Client-Version") == "" || r.Header.Get("X-Session-Id") == "" {
+			t.Error("incorrect model endpoint, authentication, or desktop campaign headers")
 		}
 		var body struct {
 			Model   string
@@ -347,4 +348,494 @@ func TestPlanQuotaDegradesGracefullyAndSupportsCampaignOnly(t *testing.T) {
 			t.Fatalf("unexpected campaign-only bucket: %+v", got)
 		}
 	})
+}
+
+func TestCustomResearchEndpointCatalogExecutionAndQuota(t *testing.T) {
+	var unlimitedMode atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer test-research-key" {
+			w.WriteHeader(http.StatusUnauthorized)
+			fmt.Fprint(w, `{"msg":"invalid key ak-1234567890abcdef"}`)
+			return
+		}
+		switch r.URL.Path {
+		case "/v1/models":
+			fmt.Fprint(w, `{"data":[{"created":1796390248,"id":"step-5","object":"model","owned_by":"system","support_apis":[
+				{"id":"chat","desc":"chat"},
+				{"id":"responses","desc":"responses"}
+			]}]}`)
+		case "/v1/chat/completions":
+			var body struct {
+				Model  string `json:"model"`
+				Stream bool   `json:"stream"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("decode completion request: %v", err)
+			}
+			if body.Model != "step-5" {
+				t.Errorf("expected stripped upstream model step-5, got %q", body.Model)
+			}
+			if body.Stream {
+				w.Header().Set("Content-Type", "text/event-stream")
+				// 验证无 [DONE] 但包含 finish_reason 与 usage 的正常流闭合。
+				fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1}}\n\n")
+				return
+			}
+			w.Header().Set("Retry-After", "45")
+			w.WriteHeader(http.StatusTooManyRequests)
+			fmt.Fprint(w, `{"error":{"message":"you have no left credit for step plan with Bearer secret123"}}`)
+		case defaultDeskCostPath:
+			if unlimitedMode.Load() {
+				fmt.Fprint(w, `{"code":200,"msg":"success","data":{"usage_summary":{"unlimited":true,"used":12.5,"cost_currency":"CNY","period_key":"total"},"budget_pool_usages":[{"pool_name":"StepThesis","binding_enabled":true,"binding_unlimited":true,"used":12.5,"cost_currency":"CNY"}]}}`)
+				return
+			}
+			fmt.Fprint(w, `{"code":200,"msg":"success","data":{"usage_summary":{"unlimited":false,"used":0,"total":1000,"cost_currency":"CNY","reset_cycle":"none","period_key":"total","total_calls":0},"budget_pool_usages":[{"pool_name":"StepThesis","binding_enabled":true,"total_quota":1000,"binding_quota_limit":1000,"remaining_quota":1000,"used":0,"cost_currency":"CNY","total_calls":0}]}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	rawCred := []byte(fmt.Sprintf(`{"type":%q,"api_key":"test-research-key","api_base":%q,"expires_at":"2027-01-05T22:54:00+08:00","label":"StepThesis"}`, ProviderID, server.URL+"/v1"))
+	parsed, err := parseAuth(marshal(t, pluginapi.AuthParseRequest{Provider: ProviderID, RawJSON: rawCred}))
+	if err != nil || !parsed.Handled || !strings.HasPrefix(parsed.Auth.ID, ProviderID+"-") || parsed.Auth.Label != "StepThesis" {
+		t.Fatalf("expected auto-derived account_id and custom label, got %+v, err=%v", parsed, err)
+	}
+
+	callbacks := make(chan string, 4)
+	p := NewPlugin(func(method string, data []byte) ([]byte, error) {
+		var ev struct {
+			Error string `json:"error"`
+		}
+		_ = json.Unmarshal(data, &ev)
+		callbacks <- method + ":" + ev.Error
+		return []byte(`{"ok":true}`), nil
+	})
+	defer p.cancel()
+
+	models, err := p.modelsForAuth(marshal(t, pluginapi.AuthModelRequest{
+		AuthProvider: ProviderID, StorageJSON: rawCred, Metadata: parsed.Auth.Metadata,
+	}))
+	if err != nil || len(models.Models) != 1 {
+		t.Fatalf("expected 1 research model, got %+v, err=%v", models, err)
+	}
+	m := models.Models[0]
+	if m.ID != "step-plan/step-5-research" || m.Name != "step-5-research" || m.ContextLength != 1_000_000 || m.MaxCompletionTokens != 65_536 || m.Thinking == nil {
+		t.Fatalf("unexpected research model metadata: %+v", m)
+	}
+
+	// 验证非流式 429 额度耗尽错误分类、Retry-After 与敏感令牌脱敏。
+	execReq := marshal(t, executionRequest{
+		ExecutorRequest: pluginapi.ExecutorRequest{
+			Model: "step-plan/step-5-research", AuthProvider: ProviderID,
+			StorageJSON: rawCred, AuthMetadata: parsed.Auth.Metadata,
+			Payload: []byte(`{"messages":[{"role":"user","content":"ping"}]}`),
+		},
+		StreamID: "s-research",
+	})
+	_, execErr := p.execute(execReq, false)
+	abiErr, ok := execErr.(*pluginabi.Error)
+	if !ok || abiErr.Code != "quota_exceeded" || abiErr.RetryAfterSeconds != 45 || strings.Contains(abiErr.Message, "secret123") || !strings.Contains(abiErr.Message, "no left credit") {
+		t.Fatalf("unexpected 429 error mapping: %+v (%v)", abiErr, execErr)
+	}
+
+	// 验证无 [DONE] 的完成流正常闭合。
+	if _, err := p.execute(execReq, true); err != nil {
+		t.Fatalf("stream execute failed: %v", err)
+	}
+	for _, wantPrefix := range []string{pluginabi.MethodHostStreamEmit + ":", pluginabi.MethodHostStreamClose + ":"} {
+		select {
+		case got := <-callbacks:
+			if !strings.HasPrefix(got, wantPrefix) || strings.HasSuffix(got, "before completion") {
+				t.Fatalf("unexpected stream callback %q (want prefix %q)", got, wantPrefix)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for stream callbacks")
+		}
+	}
+
+	// 验证专属科研预算池配额与到期时间、待激活提示。
+	quota, err := p.quotaForAuth(marshal(t, pluginapi.QuotaFetchRequest{
+		AuthID: parsed.Auth.ID, Provider: ProviderID, StorageJSON: rawCred, Metadata: parsed.Auth.Metadata,
+	}))
+	if err != nil || quota.Subscription == nil || quota.Subscription.Plan != "StepThesis 科研计划" {
+		t.Fatalf("unexpected research quota response: %+v, err=%v", quota, err)
+	}
+	row := quota.Groups[0].Buckets[0]
+	if row.Window != "月度科研专属额度" || row.RemainingFraction != 1 || row.ResetTime == "" ||
+		!strings.Contains(row.Description, "剩余 ¥1000.00 / ¥1000.00") ||
+		!strings.Contains(row.Description, "到期 2027-01-05") ||
+		!strings.Contains(row.Description, "待首次调用激活") {
+		t.Fatalf("unexpected research quota bucket: %+v", row)
+	}
+	if len(quota.Summary) != 1 || quota.Summary[0].Label != "科研额度有效期至 2027-01-05 22:54" {
+		t.Fatalf("unexpected research quota summary: %+v", quota.Summary)
+	}
+
+	// 验证 unlimited 模式分支。
+	unlimitedMode.Store(true)
+	uQuota, err := p.quotaForAuth(marshal(t, pluginapi.QuotaFetchRequest{
+		AuthID: parsed.Auth.ID, Provider: ProviderID, StorageJSON: rawCred, Metadata: parsed.Auth.Metadata,
+	}))
+	if err != nil || uQuota.Groups[0].Buckets[0].RemainingFraction != 1 || !strings.Contains(uQuota.Groups[0].Buckets[0].Description, "已用 ¥12.50（不限额）") {
+		t.Fatalf("unexpected unlimited quota bucket: %+v, err=%v", uQuota, err)
+	}
+}
+
+func TestSingleCardMergedResearchViaPluginConfig(t *testing.T) {
+	var hitSub, hitResearch atomic.Int32
+	subServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/step_plan/v1/models":
+			fmt.Fprint(w, `{"data":[{"id":"step-5","supported_protocols":["chat"]}]}`)
+		case "/step_plan/v1/chat/completions":
+			if r.Header.Get("Authorization") != "Bearer sub-key" {
+				t.Errorf("expected subscription key, got %q", r.Header.Get("Authorization"))
+			}
+			hitSub.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"choices":[{"message":{"content":"from-sub"}}]}`)
+		case "/step_plan/v1/usage":
+			fmt.Fprint(w, `{"plan":{"name":"Token Plus"},"quota":{"credit_buckets":[{"type":"subscription","total":"100","remaining":"60"}]}}`)
+		case creditGrantsPath:
+			fmt.Fprint(w, `{"status":1,"total":{"credit_total":"200","credit_residual":"200"},"grants":[{"status":2,"credit_total":"200","credit_residual":"200","expire_at":"1796572799"}]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer subServer.Close()
+
+	resServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer res-key" {
+			t.Errorf("expected research key, got %q", r.Header.Get("Authorization"))
+		}
+		switch r.URL.Path {
+		case "/v1/models":
+			fmt.Fprint(w, `{"data":[{"id":"step-5","support_apis":[{"id":"chat"}]}]}`)
+		case "/v1/chat/completions":
+			if r.Header.Get("X-Step-Client") != "" {
+				t.Errorf("research endpoint must not leak desktop X-Step-Client header, got %q", r.Header.Get("X-Step-Client"))
+			}
+			var body struct {
+				Model string `json:"model"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body.Model != "step-5" {
+				t.Errorf("expected upstream model step-5, got %q", body.Model)
+			}
+			hitResearch.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"choices":[{"message":{"content":"from-research"}}]}`)
+		case defaultDeskCostPath:
+			fmt.Fprint(w, `{"code":200,"data":{"usage_summary":{"unlimited":false,"used":10,"total":1000,"cost_currency":"CNY","total_calls":2}}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer resServer.Close()
+
+	p := NewPlugin(nil)
+	defer p.cancel()
+	p.desktopFeedURL = ""
+	p.authBase = subServer.URL
+	p.apiBase = subServer.URL + "/step_plan/v1"
+	p.stepCodeLoginPath = filepath.Join(t.TempDir(), "missing.json")
+
+	yamlCfg := fmt.Sprintf("enabled: true\nresearch_api_key: res-key\nresearch_api_base: %s/v1\nstore:\n  name: ignored\n", resServer.URL)
+	regOut, err := p.HandleMethod(pluginabi.MethodPluginReconfigure, marshal(t, map[string]any{"config_yaml": []byte(yamlCfg)}))
+	if err != nil {
+		t.Fatalf("reconfigure failed: %v", err)
+	}
+	regMeta := regOut.(map[string]any)["metadata"].(pluginapi.Metadata)
+	if len(regMeta.ConfigFields) != 1 || regMeta.ConfigFields[0].Name != "research_api_key" {
+		t.Fatalf("expected single visual ConfigField research_api_key, got %+v", regMeta.ConfigFields)
+	}
+	// 验证仅配置 research_api_key 时默认内置端点与后缀全部自动就绪。
+	defaultOnly := parseResearchConfig([]byte("research_api_key: ak-demo\n"))
+	if !defaultOnly.enabled() || defaultOnly.APIBase != defaultResearchAPIBase || defaultOnly.ModelSuffix != "-research" {
+		t.Fatalf("expected built-in defaults when only research_api_key is set, got %+v", defaultOnly)
+	}
+
+	models, err := p.modelsForAuth(marshal(t, pluginapi.AuthModelRequest{
+		AuthProvider: ProviderID, Metadata: map[string]any{"api_key": "sub-key"},
+	}))
+	if err != nil || len(models.Models) != 2 || models.Models[0].ID != "step-plan/step-5" || models.Models[1].ID != "step-plan/step-5-research" {
+		t.Fatalf("expected merged [step-5, step-5-research] on single card, got %+v, err=%v", models.Models, err)
+	}
+
+	// 同一张卡片分别调用两个模型，验证精准分流到各自端点。
+	for _, tc := range []string{"step-plan/step-5", "step-plan/step-5-research"} {
+		if _, err := p.execute(marshal(t, executionRequest{
+			ExecutorRequest: pluginapi.ExecutorRequest{
+				Model: tc, AuthProvider: ProviderID,
+				AuthMetadata: map[string]any{"api_key": "sub-key"},
+				Payload:      []byte(`{"messages":[{"role":"user","content":"hi"}]}`),
+			},
+		}), false); err != nil {
+			t.Fatalf("execute %s failed: %v", tc, err)
+		}
+	}
+	if hitSub.Load() != 1 || hitResearch.Load() != 1 {
+		t.Fatalf("expected 1 sub hit and 1 research hit, got sub=%d research=%d", hitSub.Load(), hitResearch.Load())
+	}
+
+	// 验证单张卡片同时返回 3 条并排进度条（活动额度、月度订阅额度、月度科研专属额度）。
+	quota, err := p.quotaForAuth(marshal(t, pluginapi.QuotaFetchRequest{
+		AuthID: "single-card", Provider: ProviderID, Metadata: map[string]any{"api_key": "sub-key"},
+	}))
+	if err != nil || len(quota.Groups) != 1 || len(quota.Groups[0].Buckets) != 3 {
+		t.Fatalf("expected 3 buckets on single card, got %+v, err=%v", quota, err)
+	}
+	b := quota.Groups[0].Buckets
+	if !strings.HasPrefix(b[0].Window, "活动额度（") || b[1].Window != "月度订阅额度" || b[2].Window != "月度科研专属额度" {
+		t.Fatalf("unexpected bucket windows: %+v", b)
+	}
+}
+
+func TestRemoteDesktopVersionSyncAndStepQueueProtocol(t *testing.T) {
+	var (
+		compCalls  atomic.Int32
+		pollCalls  atomic.Int32
+		seenQueue  string
+		feedVer    = "1.2.0"
+		capLimitOn atomic.Bool
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/stepcode-desktop/latest.json":
+			fmt.Fprintf(w, `{"product":"stepcode-desktop","version":%q,"assets":[]}`, feedVer)
+		case "/stepcode/v1/queue":
+			if r.Header.Get(queueIDHeader) == "" || r.Header.Get(queueIDHeader) != seenQueue {
+				t.Errorf("queue poll did not preserve queue id: got %q want %q", r.Header.Get(queueIDHeader), seenQueue)
+			}
+			n := pollCalls.Add(1)
+			if n == 1 {
+				fmt.Fprint(w, `{"state":"waiting","position":2,"retry_after_ms":15}`)
+				return
+			}
+			fmt.Fprint(w, `{"state":"ready","retry_after_ms":15}`)
+		case "/step_plan/v1/chat/completions":
+			if r.Header.Get("X-Step-Client") != stepDesktopClientName || r.Header.Get("X-Step-Client-Version") != "1.2.0" {
+				t.Errorf("expected synced remote desktop version 1.2.0, got client=%q ver=%q", r.Header.Get("X-Step-Client"), r.Header.Get("X-Step-Client-Version"))
+			}
+			if capLimitOn.Load() {
+				w.Header().Set(limitScopeHeader, "upstream_capacity")
+				w.Header().Set(retryAfterMsHeader, "2200")
+				w.WriteHeader(http.StatusTooManyRequests)
+				fmt.Fprint(w, `{"error":{"message":"Step is at capacity right now."}}`)
+				return
+			}
+			c := compCalls.Add(1)
+			qid := r.Header.Get(queueIDHeader)
+			if qid == "" {
+				t.Error("missing X-Stepcode-Queue-Id header")
+			}
+			if c == 1 {
+				seenQueue = qid
+				w.Header().Set(queueStateHeader, "waiting")
+				w.Header().Set(retryAfterMsHeader, "15")
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			if qid != seenQueue {
+				t.Errorf("retry did not reuse queue id: got %q want %q", qid, seenQueue)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"choices":[{"message":{"content":"queued-ok"}}],"usage":{"prompt_tokens":3,"completion_tokens":1}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	p := NewPlugin(nil)
+	defer p.cancel()
+	// 模拟无本地客户端的裸环境，从公开更新源拉取最新桌面版号。
+	p.desktopVersion = defaultStepDesktopVersion
+	p.desktopFeedURL = server.URL + "/stepcode-desktop/latest.json"
+	p.apiBase = server.URL + "/step_plan/v1"
+	p.customQueueEndpoint = server.URL + "/stepcode/v1/queue"
+
+	if err := p.refreshDesktopVersionOnce(p.ctx); err != nil || p.getDesktopVersion() != "1.2.0" {
+		t.Fatalf("expected remote desktop version 1.2.0, got %q, err=%v", p.getDesktopVersion(), err)
+	}
+	// 验证旧版本号不会覆盖已缓存的新版本。
+	p.setDesktopVersionIfNewer("1.0.1")
+	if p.getDesktopVersion() != "1.2.0" {
+		t.Fatalf("desktop version regressed to %q", p.getDesktopVersion())
+	}
+
+	req := marshal(t, executionRequest{
+		ExecutorRequest: pluginapi.ExecutorRequest{
+			Model: "step-plan/step-5", AuthProvider: ProviderID,
+			AuthMetadata: map[string]any{"api_key": "sub-key"},
+			Payload:      []byte(`{"messages":[{"role":"user","content":"hi"}]}`),
+		},
+	})
+	got, err := p.execute(req, false)
+	if err != nil || compCalls.Load() != 2 || pollCalls.Load() != 2 || !strings.Contains(string(got.(pluginapi.ExecutorResponse).Payload), "queued-ok") {
+		t.Fatalf("expected queue wait -> ready -> success, comp=%d poll=%d err=%v", compCalls.Load(), pollCalls.Load(), err)
+	}
+
+	// 验证 upstream_capacity 429 不会被误判为个人额度耗尽。
+	capLimitOn.Store(true)
+	_, capErr := p.execute(req, false)
+	abiErr, ok := capErr.(*pluginabi.Error)
+	if !ok || abiErr.Code != "rate_limited" || !abiErr.Retryable || abiErr.RetryAfterSeconds != 3 {
+		t.Fatalf("expected retryable rate_limited with 3s retry_after, got %+v (%v)", abiErr, capErr)
+	}
+}
+
+func TestCampaignMaximizeQueueAndStrictFallbackOnlyWhenExhaustedOrExpired(t *testing.T) {
+	var (
+		desktopCalls  atomic.Int32
+		normalCalls   atomic.Int32
+		grantMode     atomic.Int32 // 0: 充足未过期; 1: 积分耗尽; 2: 已跨过 server_time 过期
+		desktopErrTyp atomic.Int32 // 0: 排队后成功; 1: upstream_capacity 429; 2: queue_full; 3: 普通 RPM 429; 4: 耗尽/过期 429
+		queuePolls    atomic.Int32
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case creditGrantsPath:
+			nowSrv := time.Now().Unix()
+			switch grantMode.Load() {
+			case 0:
+				fmt.Fprintf(w, `{"status":1,"server_time":%d,"total":{"credit_total":"200000000","credit_residual":"150000000"},"grants":[{"status":2,"credit_total":"200000000","credit_residual":"150000000","expire_at":%d,"usable_now":true}]}`, nowSrv, nowSrv+3600)
+			case 1:
+				fmt.Fprintf(w, `{"status":1,"server_time":%d,"total":{"credit_total":"200000000","credit_residual":"0"},"grants":[{"status":3,"credit_total":"200000000","credit_residual":"0","expire_at":%d,"usable_now":false}]}`, nowSrv, nowSrv+3600)
+			case 2:
+				fmt.Fprintf(w, `{"status":1,"server_time":%d,"total":{"credit_total":"200000000","credit_residual":"90000000"},"grants":[{"status":2,"credit_total":"200000000","credit_residual":"90000000","expire_at":%d,"usable_now":false}]}`, nowSrv, nowSrv-5)
+			}
+		case "/stepcode/v1/queue":
+			n := queuePolls.Add(1)
+			if n == 1 {
+				// 模拟轮询途中偶发一次 502 网关抖动，验证不会退队也不会切正常套餐。
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			fmt.Fprint(w, `{"state":"ready","retry_after_ms":10}`)
+		case "/step_plan/v1/chat/completions":
+			clientHdr := r.Header.Get("X-Step-Client")
+			switch clientHdr {
+			case stepDesktopClientName:
+				c := desktopCalls.Add(1)
+				switch desktopErrTyp.Load() {
+				case 0:
+					if c == 1 {
+						w.Header().Set(queueStateHeader, "waiting")
+						w.Header().Set(retryAfterMsHeader, "10")
+						w.WriteHeader(http.StatusTooManyRequests)
+						return
+					}
+					w.Header().Set("Content-Type", "application/json")
+					fmt.Fprint(w, `{"choices":[{"message":{"content":"campaign-ok"}}]}`)
+				case 1:
+					w.Header().Set(limitScopeHeader, "upstream_capacity")
+					w.WriteHeader(http.StatusTooManyRequests)
+					fmt.Fprint(w, `{"error":{"message":"busy"}}`)
+				case 2:
+					w.Header().Set(queueStateHeader, "closed")
+					w.Header().Set(queueReasonHeader, "queue_full")
+					w.WriteHeader(http.StatusTooManyRequests)
+				case 3:
+					// 模拟未携带 limitScope 头的瞬时频率限制，但活动积分仍充足，绝不允许切去正常套餐。
+					w.WriteHeader(http.StatusTooManyRequests)
+					fmt.Fprint(w, `{"error":{"message":"rate limit per minute"}}`)
+				case 4:
+					w.Header().Set(limitScopeHeader, "user_quota")
+					w.WriteHeader(http.StatusTooManyRequests)
+					fmt.Fprint(w, `{"error":{"message":"campaign credit exhausted"}}`)
+				}
+			case clientName:
+				normalCalls.Add(1)
+				if r.Header.Get(queueIDHeader) != "" {
+					t.Errorf("normal channel must not carry stepcode queue header, got %q", r.Header.Get(queueIDHeader))
+				}
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprint(w, `{"choices":[{"message":{"content":"normal-plan-ok"}}]}`)
+			default:
+				t.Errorf("unexpected X-Step-Client header %q", clientHdr)
+				w.WriteHeader(http.StatusBadRequest)
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	p := NewPlugin(nil)
+	defer p.cancel()
+	p.desktopFeedURL = ""
+	p.authBase = server.URL
+	p.apiBase = server.URL + "/step_plan/v1"
+	p.customQueueEndpoint = server.URL + "/stepcode/v1/queue"
+
+	req := marshal(t, executionRequest{
+		ExecutorRequest: pluginapi.ExecutorRequest{
+			Model: "step-plan/step-5", AuthProvider: ProviderID,
+			AuthMetadata: map[string]any{"api_key": "sub-key"},
+			Payload:      []byte(`{"messages":[{"role":"user","content":"hi"}]}`),
+		},
+	})
+
+	// 1. 活动积分充足时遇到高峰排队（含轮询 502 瞬时抖动），全程走排队放行，绝不动用正常套餐通道。
+	got, err := p.execute(req, false)
+	if err != nil || normalCalls.Load() != 0 || !strings.Contains(string(got.(pluginapi.ExecutorResponse).Payload), "campaign-ok") {
+		t.Fatalf("expected campaign queue success without normal fallback, normal=%d err=%v", normalCalls.Load(), err)
+	}
+
+	// 2. 活动积分仍充足时，无论遇到算力拥塞、队列满员还是瞬时 RPM 429，都严禁切往正常套餐通道消耗付费积分。
+	for _, errCase := range []int32{1, 2, 3} {
+		desktopErrTyp.Store(errCase)
+		if _, err := p.execute(req, false); err == nil {
+			t.Fatalf("expected error for case %d while staying on campaign channel", errCase)
+		}
+		if normalCalls.Load() != 0 {
+			t.Fatalf("case %d must NOT switch to normal subscription channel while campaign credits remain! normalCalls=%d", errCase, normalCalls.Load())
+		}
+	}
+
+	// 3. 临界最后一笔活动积分刚刚耗尽：桌面通道返回 429，经 ListMyCreditGrants 实时权威核验耗尽后，同轮无缝切回正常套餐通道成功，且后续请求直走正常套餐通道。
+	grantMode.Store(1)
+	desktopErrTyp.Store(4)
+	desktopBefore := desktopCalls.Load()
+	gotFallback, err := p.execute(req, false)
+	if err != nil || normalCalls.Load() != 1 || !strings.Contains(string(gotFallback.(pluginapi.ExecutorResponse).Payload), "normal-plan-ok") {
+		t.Fatalf("expected seamless same-turn switch to normal channel when exhausted, normal=%d err=%v", normalCalls.Load(), err)
+	}
+	desktopAfterExhaust := desktopCalls.Load()
+	if desktopAfterExhaust != desktopBefore+1 {
+		t.Fatalf("expected 1 desktop attempt before fallback, got delta=%d", desktopAfterExhaust-desktopBefore)
+	}
+	// 紧接着下一次请求命中已耗尽缓存，零额外桌面探测直接走正常套餐通道。
+	if _, err := p.execute(req, false); err != nil || normalCalls.Load() != 2 || desktopCalls.Load() != desktopAfterExhaust {
+		t.Fatalf("expected cached direct normal channel call, desktop=%d normal=%d err=%v", desktopCalls.Load(), normalCalls.Load(), err)
+	}
+
+	// 4. 模拟活动包虽有剩余积分但刚跨过到期秒数（过期）：穿透缓存实时核验过期后直走正常套餐通道。
+	grantMode.Store(2)
+	p.campaignMu.Lock()
+	p.campaignStates["sub-key"] = campaignGrantState{
+		confirmed:          true,
+		usable:             true,
+		maxExpireLocalUnix: time.Now().Unix() - 1, // 刚刚跨过本地到期时刻
+		checkedAt:          time.Now(),
+	}
+	p.campaignMu.Unlock()
+	if _, err := p.execute(req, false); err != nil || normalCalls.Load() != 3 || desktopCalls.Load() != desktopAfterExhaust {
+		t.Fatalf("expected expired campaign to switch cleanly to normal channel without desktop retry, desktop=%d normal=%d err=%v", desktopCalls.Load(), normalCalls.Load(), err)
+	}
+
+	// 5. 模拟用户随后领取了新一期未过期活动包，刷新额度后立即自动恢复优先走桌面活动通道。
+	grantMode.Store(0)
+	desktopErrTyp.Store(0)
+	desktopCalls.Store(0)
+	queuePolls.Store(0)
+	p.campaignMu.Lock()
+	delete(p.campaignStates, "sub-key")
+	p.campaignMu.Unlock()
+	gotRecovered, err := p.execute(req, false)
+	if err != nil || normalCalls.Load() != 3 || !strings.Contains(string(gotRecovered.(pluginapi.ExecutorResponse).Payload), "campaign-ok") {
+		t.Fatalf("expected automatic return to desktop campaign mode once new grant is active, normal=%d err=%v", normalCalls.Load(), err)
+	}
 }

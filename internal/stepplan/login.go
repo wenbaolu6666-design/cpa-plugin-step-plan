@@ -39,6 +39,7 @@ type credential struct {
 	Type      string `json:"type"`
 	AccountID string `json:"account_id"`
 	Key       string `json:"api_key"`
+	Label     string `json:"label"`
 }
 
 func (p *Plugin) startLogin() (pluginapi.AuthLoginStartResponse, error) {
@@ -203,14 +204,26 @@ func parseAuth(raw []byte) (pluginapi.AuthParseResponse, error) {
 	if json.Unmarshal(req.RawJSON, &file) != nil || file.Type != ProviderID {
 		return pluginapi.AuthParseResponse{}, nil
 	}
-	if !flowIDPattern.MatchString(file.AccountID) || readKey(req.RawJSON, nil) == "" {
+	key := readKey(req.RawJSON, nil)
+	if key == "" {
+		return pluginapi.AuthParseResponse{}, nil
+	}
+	accountID := strings.TrimSpace(file.AccountID)
+	if accountID == "" {
+		// 支持手动导入未显式填写 account_id 的凭据文件，基于密钥哈希自动生成稳定标识。
+		sum := sha256.Sum256([]byte(key))
+		accountID = ProviderID + "-" + hex.EncodeToString(sum[:12])
+	} else if !flowIDPattern.MatchString(accountID) {
 		return pluginapi.AuthParseResponse{}, nil
 	}
 	var metadata map[string]any
 	if err := json.Unmarshal(req.RawJSON, &metadata); err != nil {
 		return pluginapi.AuthParseResponse{}, err
 	}
-	auth := authData(file.AccountID, strings.TrimSpace(file.Key))
+	auth := authData(accountID, key)
+	if customLabel := strings.TrimSpace(file.Label); customLabel != "" && !strings.ContainsAny(customLabel, "\r\n") {
+		auth.Label = customLabel
+	}
 	for name, value := range auth.Metadata {
 		metadata[name] = value
 	}

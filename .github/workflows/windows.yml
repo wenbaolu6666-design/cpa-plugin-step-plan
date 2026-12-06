@@ -87,7 +87,7 @@ jobs:
           dll="step-plan-oauth.$LIB_EXTENSION"
           go build -buildmode=c-shared -trimpath -ldflags="-s -w" -o "out/$dll" ./cmd/step-plan-plugin
           asset="step-plan-oauth_${version}_${TARGET_OS}_${TARGET_ARCH}.zip"
-          python -m zipfile -c "out/$asset" "out/$dll"
+          (cd out && python -m zipfile -c "$asset" "$dll")
       - uses: actions/upload-artifact@v4
         with:
           name: step-plan-oauth-${{ matrix.target }}-${{ matrix.arch }}

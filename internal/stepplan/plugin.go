@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -16,53 +18,95 @@ import (
 )
 
 const (
-	ProviderID  = "step-plan-oauth"
-	Version     = "0.1.5"
-	modelID     = "step-5"
-	modelPrefix = "step-plan/"
-	modelAlias  = modelPrefix + modelID
-	logoURL     = "https://raw.githubusercontent.com/wenbaolu6666-design/cpa-plugin-step-plan/main/assets/logo.svg"
-	clientName  = "cli-proxy-api"
+	ProviderID                = "step-plan-oauth"
+	Version                   = "0.1.6"
+	modelID                   = "step-5"
+	modelPrefix               = "step-plan/"
+	modelAlias                = modelPrefix + modelID
+	logoURL                   = "https://raw.githubusercontent.com/wenbaolu6666-design/cpa-plugin-step-plan/main/assets/logo.svg"
+	clientName                = "cli-proxy-api"
+	stepDesktopClientName     = "stepcode-desktop"
+	defaultStepDesktopVersion = "1.0.2"
 )
 
 var modelIDPattern = regexp.MustCompile("^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 type Plugin struct {
-	ctx               context.Context
-	cancel            context.CancelFunc
-	client            *http.Client
-	authBase          string
-	apiBase           string
-	stepCodeLoginPath string
-	hostCall          func(string, []byte) ([]byte, error)
-	loginsMu          sync.Mutex
-	logins            map[string]*login
-	sessionsMu        sync.Mutex
-	sessions          map[string]dashboardSession
+	ctx                 context.Context
+	cancel              context.CancelFunc
+	client              *http.Client
+	authBase            string
+	apiBase             string
+	verMu               sync.RWMutex
+	desktopVersion      string
+	desktopFeedURL      string
+	updaterOnce         sync.Once
+	customQueueEndpoint string
+	stepCodeLoginPath   string
+	hostCall            func(string, []byte) ([]byte, error)
+	cfgMu               sync.RWMutex
+	researchCfg         researchConfig
+	loginsMu            sync.Mutex
+	logins              map[string]*login
+	sessionsMu          sync.Mutex
+	sessions            map[string]dashboardSession
+	campaignMu          sync.RWMutex
+	campaignStates      map[string]campaignGrantState
 }
 
 func NewPlugin(hostCall func(string, []byte) ([]byte, error)) *Plugin {
 	ctx, cancel := context.WithCancel(context.Background())
+	// 克隆默认 Transport 以保留系统代理支持，同时调大连接池上限以降低多并发请求尾延迟。
+	var transport http.RoundTripper
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		cloned := base.Clone()
+		cloned.MaxIdleConns = 64
+		cloned.MaxIdleConnsPerHost = 16
+		cloned.IdleConnTimeout = 90 * time.Second
+		cloned.TLSHandshakeTimeout = 10 * time.Second
+		transport = cloned
+	}
 	return &Plugin{
 		ctx: ctx, cancel: cancel, hostCall: hostCall,
-		client: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		}},
-		authBase: "https://platform.stepfun.com",
-		apiBase:  "https://api.stepfun.com/step_plan/v1",
-		logins:   make(map[string]*login),
-		sessions: make(map[string]dashboardSession),
+		client: &http.Client{
+			Transport: transport,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+		authBase:       "https://platform.stepfun.com",
+		apiBase:        "https://api.stepfun.com/step_plan/v1",
+		desktopVersion: detectLocalStepCodeReleaseVersion(),
+		desktopFeedURL: defaultDesktopUpdateManifestURL,
+		researchCfg:    parseResearchConfig(nil),
+		logins:         make(map[string]*login),
+		sessions:       make(map[string]dashboardSession),
+		campaignStates: make(map[string]campaignGrantState),
+	}
+}
+
+func pluginConfigFields() []pluginapi.ConfigField {
+	return []pluginapi.ConfigField{
+		{
+			Name:        "research_api_key",
+			Type:        pluginapi.ConfigFieldTypeString,
+			Default:     "",
+			Description: "StepThesis 科研专属 API Key（填写后自动启用 step-plan/step-5-research 模型与科研额度条）",
+		},
 	}
 }
 
 func (p *Plugin) HandleMethod(method string, raw []byte) (any, error) {
 	switch method {
-	case pluginabi.MethodPluginRegister, pluginabi.MethodPluginReconfigure:
+	case pluginabi.MethodPluginRegister, pluginabi.MethodPluginReconfigure, "plugin.reload":
+		p.updatePluginConfig(raw)
+		p.updaterOnce.Do(p.startDesktopVersionUpdater)
 		return map[string]any{
 			"schema_version": pluginabi.SchemaVersion,
 			"metadata": pluginapi.Metadata{
 				Name: ProviderID, Version: Version, Author: "wenbaolu6666-design", Logo: logoURL,
 				GitHubRepository: "https://github.com/wenbaolu6666-design/cpa-plugin-step-plan",
+				ConfigFields:     pluginConfigFields(),
 			},
 			"capabilities": map[string]any{
 				"auth_provider": true, "model_provider": true, "executor": true, "quota_provider": true,
@@ -136,10 +180,114 @@ func (p *Plugin) call(method string, payload any) error {
 }
 
 func upstreamError(status int, operation string) *pluginabi.Error {
-	if status == http.StatusUnauthorized {
-		return pluginabi.NewError("unauthorized", operation+": Step Plan credential rejected; sign in again", status)
+	return buildUpstreamError(status, operation, "", "", 0)
+}
+
+// upstreamErrorFromResponse 提取非 2xx 响应中的上游错误消息、限流作用域与 Retry-After，确保宿主准确识别配额耗尽与限流。
+func upstreamErrorFromResponse(resp *http.Response, operation string) *pluginabi.Error {
+	if resp == nil {
+		return upstreamError(http.StatusBadGateway, operation)
 	}
-	return pluginabi.NewError("upstream_error", fmt.Sprintf("%s: Step Plan returned HTTP %d", strings.TrimSpace(operation), status), status)
+	retryAfter := 0
+	if rawRetry := strings.TrimSpace(resp.Header.Get("Retry-After")); rawRetry != "" {
+		if sec, err := strconv.Atoi(rawRetry); err == nil && sec > 0 {
+			retryAfter = sec
+		}
+	} else if rawRetryMs := strings.TrimSpace(resp.Header.Get(retryAfterMsHeader)); rawRetryMs != "" {
+		if ms, err := strconv.ParseInt(rawRetryMs, 10, 64); err == nil && ms > 0 {
+			retryAfter = int((ms + 999) / 1000)
+		}
+	}
+	limitScope := strings.ToLower(strings.TrimSpace(resp.Header.Get(limitScopeHeader)))
+	var detail string
+	if resp.Body != nil {
+		if buf, err := io.ReadAll(io.LimitReader(resp.Body, 8192)); err == nil && len(buf) > 0 {
+			detail = extractErrorSummary(buf)
+		}
+	}
+	return buildUpstreamError(resp.StatusCode, operation, detail, limitScope, retryAfter)
+}
+
+func buildUpstreamError(status int, operation, detail, limitScope string, retryAfter int) *pluginabi.Error {
+	op := strings.TrimSpace(operation)
+	if status == http.StatusUnauthorized {
+		msg := op + ": Step Plan credential rejected; sign in again"
+		if detail != "" {
+			msg += " (" + detail + ")"
+		}
+		return pluginabi.NewError("unauthorized", msg, status)
+	}
+	msg := fmt.Sprintf("%s: Step Plan returned HTTP %d", op, status)
+	if detail != "" {
+		msg += " (" + detail + ")"
+	}
+	code := "upstream_error"
+	retryable := false
+	if status == http.StatusTooManyRequests {
+		low := strings.ToLower(detail)
+		switch limitScope {
+		case "user_quota":
+			code = "quota_exceeded"
+		case "upstream_capacity":
+			code = "rate_limited"
+			retryable = true
+			if !strings.Contains(low, "upstream_capacity") {
+				msg += " [upstream_capacity]"
+			}
+		default:
+			if strings.Contains(low, "no left credit") || strings.Contains(low, "insufficient") ||
+				strings.Contains(low, "quota") || strings.Contains(low, "balance") || strings.Contains(detail, "额度") {
+				code = "quota_exceeded"
+			} else {
+				code = "rate_limited"
+				retryable = true
+			}
+		}
+	} else if status >= 500 {
+		retryable = true
+	}
+	errObj := pluginabi.NewError(code, msg, status)
+	errObj.Retryable = retryable
+	if retryAfter > 0 {
+		errObj.RetryAfterSeconds = retryAfter
+	}
+	return errObj
+}
+
+var secretTokenScrubber = regexp.MustCompile(`(?i)(bearer\s+[a-z0-9._-]+|ak-[a-z0-9]{8,})`)
+
+func extractErrorSummary(raw []byte) string {
+	var envelope struct {
+		Message string `json:"message"`
+		Msg     string `json:"msg"`
+		Error   any    `json:"error"`
+	}
+	var candidate string
+	if json.Unmarshal(raw, &envelope) == nil {
+		switch e := envelope.Error.(type) {
+		case string:
+			candidate = e
+		case map[string]any:
+			if m, ok := e["message"].(string); ok {
+				candidate = m
+			}
+		}
+		if candidate == "" {
+			candidate = envelope.Message
+		}
+		if candidate == "" {
+			candidate = envelope.Msg
+		}
+	}
+	if candidate == "" {
+		candidate = string(raw)
+	}
+	candidate = strings.Join(strings.Fields(strings.TrimSpace(candidate)), " ")
+	candidate = secretTokenScrubber.ReplaceAllString(candidate, "[REDACTED]")
+	if len(candidate) > 240 {
+		candidate = candidate[:240] + "..."
+	}
+	return candidate
 }
 
 func noRefreshBefore() time.Time {

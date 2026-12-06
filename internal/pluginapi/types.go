@@ -41,6 +41,11 @@ type ConfigField struct {
 // ConfigFieldType classifies plugin-owned configuration values for management clients.
 type ConfigFieldType string
 
+const (
+	// ConfigFieldTypeString 表示字符串类型的插件配置项。
+	ConfigFieldTypeString ConfigFieldType = "string"
+)
+
 // ExecutorModelScope declares which model-registration paths a plugin executor supports.
 type ExecutorModelScope string
 
