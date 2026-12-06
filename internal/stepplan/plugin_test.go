@@ -462,7 +462,7 @@ func TestCustomResearchEndpointCatalogExecutionAndQuota(t *testing.T) {
 		t.Fatalf("unexpected research quota response: %+v, err=%v", quota, err)
 	}
 	row := quota.Groups[0].Buckets[0]
-	if row.Window != "科研专属额度" || row.RemainingFraction != 1 || row.ResetTime == "" ||
+	if !strings.HasPrefix(row.Window, "科研专属额度（") || !strings.HasSuffix(row.Window, "天）") || row.RemainingFraction != 1 || row.ResetTime == "" ||
 		!strings.Contains(row.Description, "已用 ¥0.00 · 剩余 ¥1000.00 / ¥1000.00") ||
 		!strings.Contains(row.Description, "有效期至 2027-01-05 22:54") ||
 		!strings.Contains(row.Description, "待首次调用激活") {
@@ -596,7 +596,7 @@ func TestSingleCardMergedResearchViaPluginConfig(t *testing.T) {
 		t.Fatalf("expected 3 buckets on single card, got %+v, err=%v", quota, err)
 	}
 	b := quota.Groups[0].Buckets
-	if !strings.HasPrefix(b[0].Window, "活动额度（") || b[1].Window != "月度订阅额度" || b[2].Window != "科研专属额度" {
+	if !strings.HasPrefix(b[0].Window, "活动额度（") || b[1].Window != "月度订阅额度" || b[2].Window != "科研专属额度（30天）" {
 		t.Fatalf("unexpected bucket windows: %+v", b)
 	}
 	if b[2].RemainingFraction != 0.99 || !strings.Contains(b[2].Description, "已用 ¥1.99（244K tok · 8 次） · 剩余 ¥998.01 / ¥1000.00") {

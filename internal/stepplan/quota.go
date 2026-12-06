@@ -581,7 +581,7 @@ func (p *Plugin) fetchCustomDeskBucket(quotaURL, key string, expiresAt time.Time
 		used = 0
 	}
 
-	windowLabel := deskQuotaWindowLabel(resetCycle, periodKey)
+	windowLabel := deskQuotaWindowLabel(resetCycle, periodKey, expiresAt)
 	resetTime, expiryDisplay := resolveDeskResetAndExpiry(expiresAt, periodKey)
 
 	var bucket pluginapi.QuotaBucket
@@ -631,7 +631,7 @@ func (p *Plugin) fetchCustomDeskBucket(quotaURL, key string, expiresAt time.Time
 	return bucket, displayPlan, nil
 }
 
-func deskQuotaWindowLabel(resetCycle, periodKey string) string {
+func deskQuotaWindowLabel(resetCycle, periodKey string, expiresAt time.Time) string {
 	switch strings.ToLower(strings.TrimSpace(resetCycle)) {
 	case "daily", "day":
 		return "每日科研专属额度"
@@ -646,8 +646,21 @@ func deskQuotaWindowLabel(resetCycle, periodKey string) string {
 		if len(periodKey) == 7 && periodKey[4] == '-' {
 			return "月度科研专属额度"
 		}
-		// 总额预算池（如 reset_cycle="none", period_key="total"）不加周期前缀，由客户端按总额池窗口模式统计并展示三大卡片。
-		return "科研专属额度"
+		// 对齐原版 ECPA 客户端 credentialWindowUsage.ts 窗口跨度匹配规则（如「（30天）」），
+		// 既准确表达非按月循环重置的总额池属性，又让原版客户端直接渲染凭据详情页第 3 张三栏统计大卡片。
+		spanDays := 30
+		if !expiresAt.IsZero() {
+			if remSec := expiresAt.Unix() - time.Now().Unix(); remSec > 0 {
+				days := int((remSec + 86399) / 86400)
+				if days < 1 {
+					days = 1
+				} else if days > 365 {
+					days = 365
+				}
+				spanDays = days
+			}
+		}
+		return fmt.Sprintf("科研专属额度（%d天）", spanDays)
 	}
 }
 
