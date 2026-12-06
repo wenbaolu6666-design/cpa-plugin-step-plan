@@ -1,12 +1,16 @@
 package stepplan
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/wenbaolu6666-design/cpa-plugin-step-plan/internal/pluginabi"
 )
 
 const (
@@ -31,6 +35,33 @@ type researchConfig struct {
 
 func (rc researchConfig) enabled() bool {
 	return rc.APIKey != "" && rc.APIBase != ""
+}
+
+func (rc researchConfig) accountID() string {
+	if strings.TrimSpace(rc.APIKey) == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(strings.TrimSpace(rc.APIKey)))
+	return ProviderID + "-" + hex.EncodeToString(sum[:12])
+}
+
+func (rc researchConfig) fileName() string {
+	id := rc.accountID()
+	if id == "" {
+		return ""
+	}
+	return id + ".json"
+}
+
+func (rc researchConfig) signature() string {
+	if !rc.enabled() {
+		return ""
+	}
+	expStr := ""
+	if !rc.ExpiresAt.IsZero() {
+		expStr = rc.ExpiresAt.UTC().Format(time.RFC3339)
+	}
+	return strings.Join([]string{rc.APIKey, rc.APIBase, rc.QuotaURL, rc.ModelSuffix, expStr}, "|")
 }
 
 // parseResearchConfig 解析宿主在 plugin.register / plugin.reconfigure 时传入的顶层 YAML 或 JSON 配置。
@@ -205,6 +236,170 @@ func (p *Plugin) updatePluginConfig(raw []byte) {
 	p.cfgMu.Lock()
 	p.researchCfg = parsed
 	p.cfgMu.Unlock()
+}
+
+// syncResearchCredentialAsync 在插件完成注册或重配置后异步落盘独立科研物理凭据卡片，避免阻塞或重入宿主注册锁。
+func (p *Plugin) syncResearchCredentialAsync() {
+	if p.hostCall == nil {
+		return
+	}
+	rcfg := p.getResearchConfig()
+	if !rcfg.enabled() {
+		return
+	}
+	go func() {
+		for _, delay := range []time.Duration{200 * time.Millisecond, time.Second, 3 * time.Second} {
+			select {
+			case <-p.ctx.Done():
+				return
+			case <-time.After(delay):
+			}
+			if err := p.ensureResearchCredentialSynced(); err == nil {
+				return
+			}
+		}
+	}()
+}
+
+// ensureResearchCredentialSynced 幂等确保插件配置中的 research_api_key 已落盘为独立的 StepThesis 物理凭据卡片，
+// 完整保留用户在该凭据上自定义的备注（note）、优先级（priority）、禁用状态与排除模型。
+func (p *Plugin) ensureResearchCredentialSynced() error {
+	if p.hostCall == nil {
+		return nil
+	}
+	rcfg := p.getResearchConfig()
+	sig := rcfg.signature()
+	if sig == "" {
+		return nil
+	}
+
+	p.researchSyncMu.Lock()
+	defer p.researchSyncMu.Unlock()
+	if p.syncedResearchSig == sig {
+		return nil
+	}
+
+	accountID := rcfg.accountID()
+	fileName := rcfg.fileName()
+
+	var listResp struct {
+		Files []struct {
+			AuthIndex string `json:"auth_index"`
+			Name      string `json:"name"`
+		} `json:"files"`
+	}
+	if err := p.callWithResult(pluginabi.MethodHostAuthList, map[string]any{}, &listResp); err != nil {
+		return err
+	}
+
+	var existing map[string]any
+	for _, entry := range listResp.Files {
+		if !strings.EqualFold(strings.TrimSpace(entry.Name), fileName) {
+			continue
+		}
+		if idx := strings.TrimSpace(entry.AuthIndex); idx != "" {
+			var getResp struct {
+				JSON json.RawMessage `json:"json"`
+			}
+			if err := p.callWithResult(pluginabi.MethodHostAuthGet, map[string]any{"auth_index": idx}, &getResp); err == nil && len(getResp.JSON) > 0 {
+				_ = json.Unmarshal(getResp.JSON, &existing)
+			}
+		}
+		break
+	}
+
+	desiredDefaultQuota := ""
+	if origin, ok := extractURLOrigin(rcfg.APIBase); ok {
+		desiredDefaultQuota = origin + defaultDeskCostPath
+	}
+
+	if existing != nil && researchMapMatchesConfig(existing, rcfg, desiredDefaultQuota) {
+		p.syncedResearchSig = sig
+		return nil
+	}
+
+	doc := make(map[string]any, 12)
+	for k, v := range existing {
+		doc[k] = v
+	}
+	doc["type"] = ProviderID
+	doc["provider"] = ProviderID
+	doc["oauth_provider"] = ProviderID
+	doc["auth_kind"] = "oauth"
+	doc["account_id"] = accountID
+	doc["api_key"] = rcfg.APIKey
+	doc["api_base"] = rcfg.APIBase
+	if _, hasDisabled := doc["disabled"]; !hasDisabled {
+		doc["disabled"] = false
+	}
+	if _, hasPriority := doc["priority"]; !hasPriority {
+		doc["priority"] = 0
+	}
+	if lbl, _ := doc["label"].(string); strings.TrimSpace(lbl) == "" {
+		doc["label"] = "StepThesis"
+	}
+	if note, _ := doc["note"].(string); strings.TrimSpace(note) == "" && existing == nil {
+		doc["note"] = "StepThesis 科研计划"
+	}
+
+	if rcfg.QuotaURL != "" && !strings.EqualFold(rcfg.QuotaURL, desiredDefaultQuota) {
+		doc["quota_url"] = rcfg.QuotaURL
+	} else {
+		delete(doc, "quota_url")
+	}
+	if rcfg.ModelSuffix != "" && rcfg.ModelSuffix != defaultCustomModelSuffix {
+		doc["model_suffix"] = rcfg.ModelSuffix
+	} else {
+		delete(doc, "model_suffix")
+	}
+	if !rcfg.ExpiresAt.IsZero() {
+		doc["expires_at"] = rcfg.ExpiresAt.UTC().Format(time.RFC3339)
+	}
+
+	rawDoc, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return err
+	}
+	rawDoc = append(rawDoc, '\n')
+	if err := p.callWithResult(pluginabi.MethodHostAuthSave, map[string]any{
+		"name": fileName,
+		"json": json.RawMessage(rawDoc),
+	}, nil); err != nil {
+		return err
+	}
+	p.syncedResearchSig = sig
+	return nil
+}
+
+func researchMapMatchesConfig(existing map[string]any, rcfg researchConfig, defaultQuotaURL string) bool {
+	gotKey, _ := existing["api_key"].(string)
+	gotBase, _ := existing["api_base"].(string)
+	if strings.TrimSpace(gotKey) != rcfg.APIKey || !strings.EqualFold(strings.TrimRight(strings.TrimSpace(gotBase), "/"), strings.TrimRight(rcfg.APIBase, "/")) {
+		return false
+	}
+	gotQuota, _ := existing["quota_url"].(string)
+	wantQuota := ""
+	if rcfg.QuotaURL != "" && !strings.EqualFold(rcfg.QuotaURL, defaultQuotaURL) {
+		wantQuota = rcfg.QuotaURL
+	}
+	if !strings.EqualFold(strings.TrimSpace(gotQuota), wantQuota) {
+		return false
+	}
+	gotSuffix, _ := existing["model_suffix"].(string)
+	wantSuffix := ""
+	if rcfg.ModelSuffix != "" && rcfg.ModelSuffix != defaultCustomModelSuffix {
+		wantSuffix = rcfg.ModelSuffix
+	}
+	if strings.TrimSpace(gotSuffix) != wantSuffix {
+		return false
+	}
+	if !rcfg.ExpiresAt.IsZero() {
+		exp, ok := readCredentialExpiry(existing, "expires_at", "valid_until")
+		if !ok || !exp.Equal(rcfg.ExpiresAt) {
+			return false
+		}
+	}
+	return true
 }
 
 // exposeModelID 为上游模型 ID 附加专属后缀，避免不同端点模型在路由层串流。

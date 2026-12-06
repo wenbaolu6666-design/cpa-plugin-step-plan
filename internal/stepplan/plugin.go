@@ -19,7 +19,7 @@ import (
 
 const (
 	ProviderID                = "step-plan-oauth"
-	Version                   = "0.1.8"
+	Version                   = "0.1.9"
 	modelID                   = "step-5"
 	modelPrefix               = "step-plan/"
 	modelAlias                = modelPrefix + modelID
@@ -46,6 +46,8 @@ type Plugin struct {
 	hostCall            func(string, []byte) ([]byte, error)
 	cfgMu               sync.RWMutex
 	researchCfg         researchConfig
+	researchSyncMu      sync.Mutex
+	syncedResearchSig   string
 	loginsMu            sync.Mutex
 	logins              map[string]*login
 	sessionsMu          sync.Mutex
@@ -91,7 +93,7 @@ func pluginConfigFields() []pluginapi.ConfigField {
 			Name:        "research_api_key",
 			Type:        pluginapi.ConfigFieldTypeString,
 			Default:     "",
-			Description: "StepThesis 科研专属 API Key（填写后自动启用 step-plan/step-5-research 模型与科研额度条）",
+			Description: "StepThesis 科研专属 API Key（填写后自动生成独立 StepThesis 科研凭据卡片，启用 step-plan/step-5-research 模型与独立额度统计）",
 		},
 	}
 }
@@ -100,6 +102,7 @@ func (p *Plugin) HandleMethod(method string, raw []byte) (any, error) {
 	switch method {
 	case pluginabi.MethodPluginRegister, pluginabi.MethodPluginReconfigure, "plugin.reload":
 		p.updatePluginConfig(raw)
+		p.syncResearchCredentialAsync()
 		p.updaterOnce.Do(p.startDesktopVersionUpdater)
 		return map[string]any{
 			"schema_version": pluginabi.SchemaVersion,
@@ -161,6 +164,10 @@ func (p *Plugin) HandleMethod(method string, raw []byte) (any, error) {
 }
 
 func (p *Plugin) call(method string, payload any) error {
+	return p.callWithResult(method, payload, nil)
+}
+
+func (p *Plugin) callWithResult(method string, payload any, out any) error {
 	if p.hostCall == nil {
 		return errors.New("CPA host callback unavailable")
 	}
@@ -173,8 +180,18 @@ func (p *Plugin) call(method string, payload any) error {
 		return err
 	}
 	var reply pluginabi.Envelope
-	if len(raw) > 0 && json.Unmarshal(raw, &reply) == nil && !reply.OK {
-		return errors.New("CPA host rejected stream callback")
+	if len(raw) > 0 && json.Unmarshal(raw, &reply) == nil {
+		if !reply.OK {
+			if reply.Error != nil && reply.Error.Message != "" {
+				return errors.New(reply.Error.Message)
+			}
+			return errors.New("CPA host rejected callback")
+		}
+		if out != nil && len(reply.Result) > 0 {
+			if err := json.Unmarshal(reply.Result, out); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }

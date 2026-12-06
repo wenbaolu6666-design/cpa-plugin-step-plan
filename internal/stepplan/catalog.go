@@ -44,13 +44,12 @@ func (p *Plugin) modelsForAuth(raw []byte) (pluginapi.ModelResponse, error) {
 		return out, nil
 	}
 	opts := p.resolveCredentialOptions(req.StorageJSON, req.Metadata)
+	if !opts.CustomBase {
+		_ = p.ensureResearchCredentialSynced()
+	}
 	seen := make(map[string]struct{}, 8)
 	if err := p.appendCatalogModels(&out.Models, seen, opts.APIBase, key, opts.ModelSuffix); err != nil {
 		return out, err
-	}
-	// 当插件设置面板配置了科研专属通道时，在同一张 Step Plan 卡片下合并暴露带科研后缀的模型。
-	if rcfg := p.getResearchConfig(); !opts.CustomBase && rcfg.enabled() {
-		_ = p.appendCatalogModels(&out.Models, seen, rcfg.APIBase, rcfg.APIKey, rcfg.ModelSuffix)
 	}
 	return out, nil
 }

@@ -46,15 +46,6 @@ func (p *Plugin) execute(raw []byte, stream bool) (any, error) {
 	targetKey := key
 	isOfficialPlan := !opts.CustomBase
 	model := upstreamModelID(in.Model, opts.ModelSuffix)
-	// 当请求命中插件设置面板中的科研专属后缀模型时，自动分流至科研专属端点与专属 Key。
-	if rcfg := p.getResearchConfig(); !opts.CustomBase && rcfg.enabled() {
-		if stripped, matched := matchSuffixedModel(in.Model, rcfg.ModelSuffix); matched {
-			targetBase = rcfg.APIBase
-			targetKey = rcfg.APIKey
-			isOfficialPlan = false
-			model = stripped
-		}
-	}
 	if !modelIDPattern.MatchString(model) {
 		return nil, pluginabi.NewError("model_not_found", "Invalid Step Plan model ID", http.StatusNotFound)
 	}

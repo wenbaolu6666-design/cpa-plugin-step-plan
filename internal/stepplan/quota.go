@@ -305,8 +305,7 @@ func (p *Plugin) quotaForAuth(raw []byte) (pluginapi.QuotaFetchResponse, error) 
 	if opts.QuotaURL != "" {
 		return p.quotaForCustomDesk(opts, key)
 	}
-	rcfg := p.getResearchConfig()
-	hasResearch := rcfg.enabled() && rcfg.QuotaURL != ""
+	_ = p.ensureResearchCredentialSynced()
 
 	cacheKey := strings.TrimSpace(req.AuthID)
 	if cacheKey == "" {
@@ -321,14 +320,12 @@ func (p *Plugin) quotaForAuth(raw []byte) (pluginapi.QuotaFetchResponse, error) 
 	}
 
 	var (
-		snapshot       usageSnapshot
-		grants         creditGrantsSnapshot
-		balance        *accountBalanceSnapshot
-		researchBucket pluginapi.QuotaBucket
-		hasResearchRow bool
-		errUsage       error
-		errGrant       error
-		wg             sync.WaitGroup
+		snapshot usageSnapshot
+		grants   creditGrantsSnapshot
+		balance  *accountBalanceSnapshot
+		errUsage error
+		errGrant error
+		wg       sync.WaitGroup
 	)
 	wg.Add(2)
 	go func() {
@@ -344,16 +341,6 @@ func (p *Plugin) quotaForAuth(raw []byte) (pluginapi.QuotaFetchResponse, error) 
 		go func() {
 			defer wg.Done()
 			balance, _ = p.fetchAccountBalance(cacheKey, req.Host.AuthDir, req.AuthID, initialSess)
-		}()
-	}
-	if hasResearch {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if b, _, errR := p.fetchCustomDeskBucket(rcfg.QuotaURL, rcfg.APIKey, rcfg.ExpiresAt); errR == nil {
-				researchBucket = b
-				hasResearchRow = true
-			}
 		}()
 	}
 	wg.Wait()
@@ -375,7 +362,7 @@ func (p *Plugin) quotaForAuth(raw []byte) (pluginapi.QuotaFetchResponse, error) 
 	}
 	if errUsage != nil {
 		var abiErr *pluginabi.Error
-		if (errors.As(errUsage, &abiErr) && abiErr.StatusCode() == http.StatusUnauthorized) || (!hasCampaign && !hasResearchRow) {
+		if (errors.As(errUsage, &abiErr) && abiErr.StatusCode() == http.StatusUnauthorized) || !hasCampaign {
 			return out, errUsage
 		}
 	} else {
@@ -431,9 +418,6 @@ func (p *Plugin) quotaForAuth(raw []byte) (pluginapi.QuotaFetchResponse, error) 
 			}
 			group.Buckets = append(group.Buckets, row)
 		}
-	}
-	if hasResearchRow {
-		group.Buckets = append(group.Buckets, researchBucket)
 	}
 	if len(group.Buckets) == 0 {
 		return out, fmt.Errorf("Step Plan did not report a credit bucket")

@@ -482,8 +482,8 @@ func TestCustomResearchEndpointCatalogExecutionAndQuota(t *testing.T) {
 	}
 }
 
-func TestSingleCardMergedResearchViaPluginConfig(t *testing.T) {
-	var hitSub, hitResearch atomic.Int32
+func TestStandaloneResearchCardProvisionedViaPluginConfig(t *testing.T) {
+	var hitSub, hitResearch, saveCalls atomic.Int32
 	subServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/step_plan/v1/models":
@@ -534,7 +534,38 @@ func TestSingleCardMergedResearchViaPluginConfig(t *testing.T) {
 	}))
 	defer resServer.Close()
 
-	p := NewPlugin(nil)
+	// 模拟宿主 auth 目录与 host.auth.list / get / save 回调。
+	var savedName string
+	var savedJSON []byte
+	hostCB := func(method string, payload []byte) ([]byte, error) {
+		switch method {
+		case pluginabi.MethodHostAuthList:
+			if savedName == "" {
+				return marshal(t, pluginabi.Envelope{OK: true, Result: json.RawMessage(`{"files":[]}`)}), nil
+			}
+			res := fmt.Sprintf(`{"files":[{"auth_index":"research-idx","name":%q}]}`, savedName)
+			return marshal(t, pluginabi.Envelope{OK: true, Result: json.RawMessage(res)}), nil
+		case pluginabi.MethodHostAuthGet:
+			res := map[string]any{"auth_index": "research-idx", "name": savedName, "json": json.RawMessage(savedJSON)}
+			return marshal(t, pluginabi.Envelope{OK: true, Result: marshal(t, res)}), nil
+		case pluginabi.MethodHostAuthSave:
+			var req struct {
+				Name string          `json:"name"`
+				JSON json.RawMessage `json:"json"`
+			}
+			if err := json.Unmarshal(payload, &req); err != nil {
+				return nil, err
+			}
+			saveCalls.Add(1)
+			savedName = req.Name
+			savedJSON = append([]byte(nil), req.JSON...)
+			return marshal(t, pluginabi.Envelope{OK: true, Result: json.RawMessage(`{"name":"` + req.Name + `"}`)}), nil
+		default:
+			return marshal(t, pluginabi.Envelope{OK: true}), nil
+		}
+	}
+
+	p := NewPlugin(hostCB)
 	defer p.cancel()
 	p.desktopFeedURL = ""
 	p.authBase = subServer.URL
@@ -550,20 +581,66 @@ func TestSingleCardMergedResearchViaPluginConfig(t *testing.T) {
 	if len(regMeta.ConfigFields) != 1 || regMeta.ConfigFields[0].Name != "research_api_key" {
 		t.Fatalf("expected single visual ConfigField research_api_key, got %+v", regMeta.ConfigFields)
 	}
-	// 验证仅配置 research_api_key 时默认内置端点与后缀全部自动就绪。
 	defaultOnly := parseResearchConfig([]byte("research_api_key: ak-demo\n"))
 	if !defaultOnly.enabled() || defaultOnly.APIBase != defaultResearchAPIBase || defaultOnly.ModelSuffix != "-research" {
 		t.Fatalf("expected built-in defaults when only research_api_key is set, got %+v", defaultOnly)
 	}
 
-	models, err := p.modelsForAuth(marshal(t, pluginapi.AuthModelRequest{
-		AuthProvider: ProviderID, Metadata: map[string]any{"api_key": "sub-key"},
-	}))
-	if err != nil || len(models.Models) != 2 || models.Models[0].ID != "step-plan/step-5" || models.Models[1].ID != "step-plan/step-5-research" {
-		t.Fatalf("expected merged [step-5, step-5-research] on single card, got %+v, err=%v", models.Models, err)
+	// 1. 验证幂等落盘独立物理科研凭据卡片，且配置未变时重复调用不会二次写盘。
+	if err := p.ensureResearchCredentialSynced(); err != nil {
+		t.Fatalf("ensureResearchCredentialSynced failed: %v", err)
+	}
+	if saveCalls.Load() != 1 || !strings.HasPrefix(savedName, ProviderID+"-") || !strings.HasSuffix(savedName, ".json") {
+		t.Fatalf("expected 1 save call with step-plan-oauth-*.json, got calls=%d name=%q", saveCalls.Load(), savedName)
+	}
+	// 模拟用户在客户端修改了备注与优先级，配置未变时不应触发写盘，修改到期时间后应无损保留用户备注与优先级。
+	var edited map[string]any
+	_ = json.Unmarshal(savedJSON, &edited)
+	edited["note"] = "step科研"
+	edited["priority"] = 3
+	savedJSON = marshal(t, edited)
+	if err := p.ensureResearchCredentialSynced(); err != nil || saveCalls.Load() != 1 {
+		t.Fatalf("unchanged config must not overwrite user edits: calls=%d err=%v", saveCalls.Load(), err)
+	}
+	yamlCfgWithExp := yamlCfg + "research_expires_at: 2027-01-05 22:54\n"
+	_, _ = p.HandleMethod(pluginabi.MethodPluginReconfigure, marshal(t, map[string]any{"config_yaml": []byte(yamlCfgWithExp)}))
+	if err := p.ensureResearchCredentialSynced(); err != nil || saveCalls.Load() != 2 {
+		t.Fatalf("expected updated config to save once more, calls=%d err=%v", saveCalls.Load(), err)
+	}
+	var afterSave map[string]any
+	_ = json.Unmarshal(savedJSON, &afterSave)
+	if afterSave["note"] != "step科研" || int(afterSave["priority"].(float64)) != 3 {
+		t.Fatalf("expected user note and priority preserved across reconfigure, got %+v", afterSave)
 	}
 
-	// 同一张卡片分别调用两个模型，验证精准分流到各自端点并携带独立 service_tier 归因标识。
+	// 2. 验证官方主卡与独立科研卡完全物理隔离：官方主卡仅暴露 step-plan/step-5 与 2 条官方配额桶。
+	subModels, err := p.modelsForAuth(marshal(t, pluginapi.AuthModelRequest{
+		AuthProvider: ProviderID, Metadata: map[string]any{"api_key": "sub-key"},
+	}))
+	if err != nil || len(subModels.Models) != 1 || subModels.Models[0].ID != "step-plan/step-5" {
+		t.Fatalf("expected official card to expose only step-plan/step-5, got %+v, err=%v", subModels.Models, err)
+	}
+	subQuota, err := p.quotaForAuth(marshal(t, pluginapi.QuotaFetchRequest{
+		AuthID: "official-card", Provider: ProviderID, Metadata: map[string]any{"api_key": "sub-key"},
+	}))
+	if err != nil || len(subQuota.Groups) != 1 || len(subQuota.Groups[0].Buckets) != 2 {
+		t.Fatalf("expected official card to have 2 buckets without research mixing, got %+v, err=%v", subQuota, err)
+	}
+
+	// 3. 验证自动落盘的独立科研物理凭据经 parseAuth 后独立暴露 step-plan/step-5-research 与 StepThesis 配额。
+	parsedRes, err := parseAuth(marshal(t, pluginapi.AuthParseRequest{
+		Provider: ProviderID, FileName: savedName, RawJSON: savedJSON,
+	}))
+	if err != nil || !parsedRes.Handled || len(parsedRes.Auths) != 0 || parsedRes.Auth.Label != "StepThesis" {
+		t.Fatalf("expected single non-virtual physical research auth, got %+v, err=%v", parsedRes, err)
+	}
+	resModels, err := p.modelsForAuth(marshal(t, pluginapi.AuthModelRequest{
+		AuthProvider: ProviderID, StorageJSON: savedJSON, Metadata: parsedRes.Auth.Metadata,
+	}))
+	if err != nil || len(resModels.Models) != 1 || resModels.Models[0].ID != "step-plan/step-5-research" {
+		t.Fatalf("expected research card to expose only step-plan/step-5-research, got %+v, err=%v", resModels.Models, err)
+	}
+
 	subResp, err := p.execute(marshal(t, executionRequest{
 		ExecutorRequest: pluginapi.ExecutorRequest{
 			Model: "step-plan/step-5", AuthProvider: ProviderID,
@@ -577,8 +654,8 @@ func TestSingleCardMergedResearchViaPluginConfig(t *testing.T) {
 	resResp, err := p.execute(marshal(t, executionRequest{
 		ExecutorRequest: pluginapi.ExecutorRequest{
 			Model: "step-plan/step-5-research", AuthProvider: ProviderID,
-			AuthMetadata: map[string]any{"api_key": "sub-key"},
-			Payload:      []byte(`{"messages":[{"role":"user","content":"hi"}]}`),
+			StorageJSON: savedJSON, AuthMetadata: parsedRes.Auth.Metadata,
+			Payload: []byte(`{"messages":[{"role":"user","content":"hi"}]}`),
 		},
 	}), false)
 	if err != nil || !strings.Contains(string(resResp.(pluginapi.ExecutorResponse).Payload), `"service_tier":"research"`) {
@@ -588,19 +665,16 @@ func TestSingleCardMergedResearchViaPluginConfig(t *testing.T) {
 		t.Fatalf("expected 1 sub hit and 1 research hit, got sub=%d research=%d", hitSub.Load(), hitResearch.Load())
 	}
 
-	// 验证单张卡片同时返回 3 条并排进度条（活动额度、月度订阅额度、科研专属额度），且已扣费 0.2% 钳制为 0.99 不误报 100%。
-	quota, err := p.quotaForAuth(marshal(t, pluginapi.QuotaFetchRequest{
-		AuthID: "single-card", Provider: ProviderID, Metadata: map[string]any{"api_key": "sub-key"},
+	resQuota, err := p.quotaForAuth(marshal(t, pluginapi.QuotaFetchRequest{
+		AuthID: parsedRes.Auth.ID, Provider: ProviderID, StorageJSON: savedJSON, Metadata: parsedRes.Auth.Metadata,
 	}))
-	if err != nil || len(quota.Groups) != 1 || len(quota.Groups[0].Buckets) != 3 {
-		t.Fatalf("expected 3 buckets on single card, got %+v, err=%v", quota, err)
+	if err != nil || len(resQuota.Groups) != 1 || len(resQuota.Groups[0].Buckets) != 1 {
+		t.Fatalf("expected 1 dedicated bucket on research card, got %+v, err=%v", resQuota, err)
 	}
-	b := quota.Groups[0].Buckets
-	if !strings.HasPrefix(b[0].Window, "活动额度（") || b[1].Window != "月度订阅额度" || b[2].Window != "科研专属额度（30天）" {
-		t.Fatalf("unexpected bucket windows: %+v", b)
-	}
-	if b[2].RemainingFraction != 0.99 || !strings.Contains(b[2].Description, "已用 ¥1.99（244K tok · 8 次） · 剩余 ¥998.01 / ¥1000.00") {
-		t.Fatalf("unexpected research bucket clamping or description: %+v", b[2])
+	rb := resQuota.Groups[0].Buckets[0]
+	if !strings.HasPrefix(rb.Window, "科研专属额度（") || rb.RemainingFraction != 0.99 ||
+		!strings.Contains(rb.Description, "已用 ¥1.99（244K tok · 8 次） · 剩余 ¥998.01 / ¥1000.00") {
+		t.Fatalf("unexpected research bucket clamping or description: %+v", rb)
 	}
 }
 
