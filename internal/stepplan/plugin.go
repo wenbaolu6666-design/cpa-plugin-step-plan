@@ -19,7 +19,7 @@ import (
 
 const (
 	ProviderID                = "step-plan-oauth"
-	Version                   = "0.1.12"
+	Version                   = "0.1.13"
 	modelID                   = "step-5"
 	modelPrefix               = "step-plan/"
 	modelAlias                = modelPrefix + modelID

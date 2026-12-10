@@ -1,0 +1,81 @@
+package stepplan
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+// contextDiagFile 是仅在检测到上下文异常时追加的诊断文件，用于区分客户端未发送任务与协议转换丢弃任务。
+const contextDiagFile = "step-plan-context-diag.log"
+
+// diagnoseContextLoss 在请求体里没有任何用户任务时记录一行诊断，正常请求零开销、零落盘。
+func diagnoseContextLoss(original []byte, payload []byte, useResponses bool, sessionID string) {
+	payloadUsers := countPayloadUserTurns(payload, useResponses)
+	if payloadUsers > 0 {
+		return
+	}
+	originalItems, originalUsers := countOriginalInput(original)
+	line := fmt.Sprintf("%s session=%s responses=%t payload_user_turns=0 original_items=%d original_user_items=%d payload_bytes=%d original_bytes=%d\n",
+		time.Now().Format(time.RFC3339Nano), sessionID, useResponses, originalItems, originalUsers, len(payload), len(original))
+	path := filepath.Join(os.TempDir(), contextDiagFile)
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	_, _ = f.WriteString(line)
+}
+
+func countPayloadUserTurns(payload []byte, useResponses bool) int {
+	var body map[string]json.RawMessage
+	if json.Unmarshal(payload, &body) != nil || body == nil {
+		return 0
+	}
+	if useResponses {
+		count := 0
+		for _, item := range decodeInputItems(body["input"]) {
+			if strings.EqualFold(rawString(item["role"]), "user") && extractItemTextOnly(item) != "" {
+				count++
+			}
+		}
+		return count
+	}
+	var messages []map[string]json.RawMessage
+	if json.Unmarshal(body["messages"], &messages) != nil {
+		return 0
+	}
+	count := 0
+	for _, message := range messages {
+		if strings.EqualFold(rawString(message["role"]), "user") {
+			count++
+		}
+	}
+	return count
+}
+
+func countOriginalInput(original []byte) (int, int) {
+	if len(original) == 0 {
+		return 0, 0
+	}
+	var probe map[string]json.RawMessage
+	if json.Unmarshal(original, &probe) != nil || probe == nil {
+		return 0, 0
+	}
+	items := decodeInputItems(probe["input"])
+	users := 0
+	for _, item := range items {
+		if strings.EqualFold(rawString(item["role"]), "user") {
+			users++
+		}
+	}
+	return len(items), users
+}
+
+func extractItemTextOnly(item map[string]any) string {
+	_, text := extractInputItemText(item)
+	return text
+}
