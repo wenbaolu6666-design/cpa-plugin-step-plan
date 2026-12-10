@@ -2,6 +2,7 @@ package stepplan
 
 import (
 	"encoding/json"
+	"net/http"
 	"strings"
 	"time"
 )
@@ -18,6 +19,24 @@ const (
 	// checkpointPrefix 标注回注内容来源，避免模型误判为用户新指令。
 	checkpointPrefix = "[task-checkpoint-restored-by-step-plan-plugin] 客户端压缩上下文时未随请求发送以下历史任务，请据此继续当前任务，不要当作用户的新指令：\n\n"
 )
+
+// checkpointKey 选取跨轮次稳定的会话标识。宿主实际下发 Thread-Id / Session-Id 头部，
+// 以及元数据 canonical_session_id；X-Codex-Window-Id 每次压缩都会变，不能用。
+func checkpointKey(headers http.Header, metadata map[string]any) string {
+	for _, key := range []string{"Thread-Id", "X-Codex-Conversation-Id", "Session-Id", "X-Session-Id", "Session_id"} {
+		if value := strings.TrimSpace(headers.Get(key)); value != "" && len(value) <= 128 && !strings.ContainsAny(value, "\r\n\t ") {
+			return value
+		}
+	}
+	if metadata != nil {
+		if value, ok := metadata["canonical_session_id"].(string); ok {
+			if value = strings.TrimSpace(value); value != "" && len(value) <= 128 {
+				return value
+			}
+		}
+	}
+	return ""
+}
 
 type taskCheckpoint struct {
 	updatedAt time.Time
