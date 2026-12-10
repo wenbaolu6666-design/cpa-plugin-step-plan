@@ -46,52 +46,7 @@ func responsesRequestBody(raw []byte, model string, stream bool) ([]byte, error)
 	} else {
 		body["stream"] = json.RawMessage("false")
 	}
-	sanitizeResponsesToolSchemas(body)
 	return json.Marshal(body)
-}
-
-// sanitizeResponsesToolSchemas 清洗 Responses 协议下扁平 function 工具的顶层 JSON Schema。
-func sanitizeResponsesToolSchemas(body map[string]json.RawMessage) bool {
-	raw, ok := body["tools"]
-	if !ok || len(raw) == 0 {
-		return false
-	}
-	var tools []map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &tools); err != nil {
-		return false
-	}
-	changed := false
-	for _, tool := range tools {
-		if rawString(tool["type"]) != "function" {
-			continue
-		}
-		paramsRaw, ok := tool["parameters"]
-		if !ok || len(paramsRaw) == 0 {
-			continue
-		}
-		var schema map[string]any
-		if err := json.Unmarshal(paramsRaw, &schema); err != nil {
-			continue
-		}
-		if !needsTopLevelSchemaFix(schema) {
-			continue
-		}
-		flattened, err := json.Marshal(flattenTopLevelSchema(schema))
-		if err != nil {
-			continue
-		}
-		tool["parameters"] = flattened
-		changed = true
-	}
-	if !changed {
-		return false
-	}
-	encoded, err := json.Marshal(tools)
-	if err != nil {
-		return false
-	}
-	body["tools"] = encoded
-	return true
 }
 
 func (p *Plugin) sendResponsesCompletion(ctx context.Context, apiBase, key string, body []byte, stream bool) (*http.Response, error) {

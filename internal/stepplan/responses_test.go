@@ -29,7 +29,7 @@ func TestResponsesProtocolRequested(t *testing.T) {
 	}
 }
 
-func TestResponsesRequestBodyRewritesModelAndSanitizesTools(t *testing.T) {
+func TestResponsesRequestBodyRewritesModelAndPreservesTools(t *testing.T) {
 	payload, err := json.Marshal(map[string]any{
 		"model": "step-plan/step-5-research",
 		"input": []any{map[string]any{"type": "message", "role": "user", "content": "hi"}},
@@ -70,11 +70,8 @@ func TestResponsesRequestBodyRewritesModelAndSanitizesTools(t *testing.T) {
 	if err := json.Unmarshal(tools[0]["parameters"], &schema); err != nil {
 		t.Fatalf("unmarshal parameters: %v", err)
 	}
-	if schema["type"] != "object" {
-		t.Fatalf("expected object schema, got %v", schema["type"])
-	}
-	if _, ok := schema["oneOf"]; ok {
-		t.Fatal("expected top level oneOf to be flattened")
+	if _, ok := schema["oneOf"]; !ok {
+		t.Fatal("responses channel must preserve the original tool schema")
 	}
 	var reasoning map[string]json.RawMessage
 	if err := json.Unmarshal(body["reasoning"], &reasoning); err != nil {
