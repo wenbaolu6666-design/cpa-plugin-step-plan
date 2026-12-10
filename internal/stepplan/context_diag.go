@@ -3,8 +3,11 @@ package stepplan
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 )
@@ -13,7 +16,7 @@ import (
 const contextDiagFile = "step-plan-context-diag.log"
 
 // diagnoseContextLoss 在请求体里没有任何用户任务时记录一行诊断，正常请求零开销、零落盘。
-func (p *Plugin) diagnoseContextLoss(original []byte, payload []byte, useResponses bool, sessionID string) {
+func (p *Plugin) diagnoseContextLoss(original []byte, payload []byte, useResponses bool, sessionID string, headers http.Header, metadata map[string]any, query url.Values) {
 	payloadUsers := countPayloadUserTurns(payload, useResponses)
 	assistantTurns := countAssistantTurns(payload, useResponses)
 	p.checkpointMu.Lock()
@@ -24,8 +27,23 @@ func (p *Plugin) diagnoseContextLoss(original []byte, payload []byte, useRespons
 		return
 	}
 	originalItems, originalUsers := countOriginalInput(original)
-	line := fmt.Sprintf("%s session=%q responses=%t payload_user_turns=%d assistant_turns=%d original_items=%d original_user_items=%d has_checkpoint=%t checkpoints=%d payload_bytes=%d original_bytes=%d\n",
-		time.Now().Format(time.RFC3339Nano), sessionID, useResponses, payloadUsers, assistantTurns, originalItems, originalUsers, hasCheckpoint, checkpointCount, len(payload), len(original))
+	headerKeys := make([]string, 0, len(headers))
+	for key := range headers {
+		headerKeys = append(headerKeys, key)
+	}
+	sort.Strings(headerKeys)
+	metaKeys := make([]string, 0, len(metadata))
+	for key := range metadata {
+		metaKeys = append(metaKeys, key)
+	}
+	sort.Strings(metaKeys)
+	queryKeys := make([]string, 0, len(query))
+	for key := range query {
+		queryKeys = append(queryKeys, key)
+	}
+	sort.Strings(queryKeys)
+	line := fmt.Sprintf("%s session=%q responses=%t payload_user_turns=%d assistant_turns=%d original_items=%d original_user_items=%d has_checkpoint=%t checkpoints=%d payload_bytes=%d original_bytes=%d headers=%v meta=%v query=%v\n",
+		time.Now().Format(time.RFC3339Nano), sessionID, useResponses, payloadUsers, assistantTurns, originalItems, originalUsers, hasCheckpoint, checkpointCount, len(payload), len(original), headerKeys, metaKeys, queryKeys)
 	path := filepath.Join(os.TempDir(), contextDiagFile)
 	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
