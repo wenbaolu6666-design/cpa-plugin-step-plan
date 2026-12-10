@@ -100,6 +100,7 @@ func (p *Plugin) restoreTaskContext(sessionID string, payload []byte, useRespons
 	if err != nil {
 		return payload
 	}
+	logCheckpointRestore(sessionID, len(updated)-len(payload))
 	return updated
 }
 
