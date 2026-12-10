@@ -20,7 +20,7 @@ func (p *Plugin) diagnoseContextLoss(original []byte, payload []byte, useRespons
 	payloadUsers := countPayloadUserTurns(payload, useResponses)
 	assistantTurns := countAssistantTurns(payload, useResponses)
 	p.checkpointMu.Lock()
-	_, hasCheckpoint := p.checkpoints[sessionID]
+	_, hasCheckpoint := p.checkpoints[checkpointID]
 	checkpointCount := len(p.checkpoints)
 	p.checkpointMu.Unlock()
 	if payloadUsers > 0 && assistantTurns > 0 {

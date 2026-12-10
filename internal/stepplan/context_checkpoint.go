@@ -12,6 +12,8 @@ const (
 	maxCheckpointBytes = 16 << 10
 	// maxCheckpointUsers 检查点最多保留最近几条用户任务原文。
 	maxCheckpointUsers = 3
+	// maxCheckpointUserRunes 每条用户任务只保留开头若干字符，任务指令通常在开头，填充正文在尾部。
+	maxCheckpointUserRunes = 4000
 	// checkpointTTL 检查点有效期，过期不再回注。
 	checkpointTTL = 24 * time.Hour
 	// maxCheckpointSessions 检查点会话数上限，超出按最旧淘汰。
@@ -113,11 +115,17 @@ func (p *Plugin) rememberTaskContext(sessionID string, payload []byte, useRespon
 	if len(texts) > maxCheckpointUsers {
 		texts = texts[len(texts)-maxCheckpointUsers:]
 	}
+	for i, item := range texts {
+		runes := []rune(item)
+		if len(runes) > maxCheckpointUserRunes {
+			texts[i] = string(runes[:maxCheckpointUserRunes])
+		}
+	}
 	text := strings.Join(texts, "\n\n")
 	if len(text) > maxCheckpointBytes {
 		runes := []rune(text)
 		if len(runes) > maxCheckpointBytes {
-			text = string(runes[len(runes)-maxCheckpointBytes:])
+			text = string(runes[:maxCheckpointBytes])
 		}
 	}
 	p.checkpointMu.Lock()
