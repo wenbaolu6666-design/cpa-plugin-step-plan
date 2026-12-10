@@ -19,7 +19,7 @@ import (
 
 const (
 	ProviderID                = "step-plan-oauth"
-	Version                   = "0.1.10"
+	Version                   = "0.1.11"
 	modelID                   = "step-5"
 	modelPrefix               = "step-plan/"
 	modelAlias                = modelPrefix + modelID
@@ -114,8 +114,8 @@ func (p *Plugin) HandleMethod(method string, raw []byte) (any, error) {
 			"capabilities": map[string]any{
 				"auth_provider": true, "model_provider": true, "executor": true, "quota_provider": true,
 				"executor_model_scope":    pluginapi.ExecutorModelScopeOAuth,
-				"executor_input_formats":  []string{"chat-completions"},
-				"executor_output_formats": []string{"chat-completions"},
+				"executor_input_formats":  []string{"chat-completions", "openai-response"},
+				"executor_output_formats": []string{"chat-completions", "openai-response"},
 			},
 		}, nil
 	case pluginabi.MethodPluginQuiesce:

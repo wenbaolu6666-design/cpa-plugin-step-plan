@@ -52,20 +52,41 @@ func (p *Plugin) execute(raw []byte, stream bool) (any, error) {
 	if stream && in.StreamID == "" {
 		return nil, fmt.Errorf("CPA did not provide a stream identifier")
 	}
-	rawBody, err := requestBody(in.Payload, model, stream)
+	clientUsesResponses := responsesProtocolRequested(in.Format, in.Payload)
+	// 科研专属与自定义端点原生支持 /responses，工具与推理档位可共存；官方套餐通道仍走 chat，需要降级翻译。
+	useResponses := clientUsesResponses && !isOfficialPlan
+	var rawBody []byte
+	var err error
+	if clientUsesResponses {
+		if isOfficialPlan {
+			rawBody, err = responsesToChatRequestBody(in.Payload, model, stream)
+		} else {
+			rawBody, err = responsesRequestBody(in.Payload, model, stream)
+		}
+	} else {
+		rawBody, err = requestBody(in.Payload, model, stream)
+	}
 	if err != nil {
 		return nil, pluginabi.NewError("invalid_request", err.Error(), http.StatusBadRequest)
 	}
-	rawBody = applyRequestGuards(rawBody, in.OriginalRequest, in.SourceFormat)
+	if !useResponses {
+		rawBody = applyRequestGuards(rawBody, in.OriginalRequest, in.SourceFormat)
+	}
 	sessionID := extractCallerSessionID(in.Headers)
 	// 顶层执行预算设为 25 分钟，完整容纳 StepCode 官方 20 分钟高峰排队等待窗口与流式生成时长。
 	ctx, cancel := context.WithTimeout(p.ctx, 25*time.Minute)
+	send := func(sendCtx context.Context, payload []byte) (*http.Response, string, error) {
+		if useResponses {
+			return p.openResponsesCompletion(sendCtx, targetBase, targetKey, payload, stream)
+		}
+		return p.openCompletion(sendCtx, targetBase, targetKey, payload, stream, isOfficialPlan, sessionID)
+	}
 	requestPayload := rawBody
-	response, resolvedTier, err := p.openCompletion(ctx, targetBase, targetKey, requestPayload, stream, isOfficialPlan, sessionID)
+	response, resolvedTier, err := send(ctx, requestPayload)
 	if err != nil && requiresNoReasoningEffortWithTools(err) {
 		if retryBody, ok := bodyWithoutReasoningEffort(requestPayload); ok {
 			requestPayload = retryBody
-			response, resolvedTier, err = p.openCompletion(ctx, targetBase, targetKey, requestPayload, stream, isOfficialPlan, sessionID)
+			response, resolvedTier, err = send(ctx, requestPayload)
 		}
 	}
 	if err != nil {
@@ -76,14 +97,18 @@ func (p *Plugin) execute(raw []byte, stream bool) (any, error) {
 	if stream {
 		reopen := func() (*http.Response, string, context.CancelFunc, error) {
 			retryCtx, retryCancel := context.WithTimeout(p.ctx, 25*time.Minute)
-			retryResp, retryTier, retryErr := p.openCompletion(retryCtx, targetBase, targetKey, requestPayload, stream, isOfficialPlan, sessionID)
+			retryResp, retryTier, retryErr := send(retryCtx, requestPayload)
 			if retryErr != nil {
 				retryCancel()
 				return nil, "", nil, retryErr
 			}
 			return retryResp, retryTier, retryCancel, nil
 		}
-		go p.forwardStreamWithRetry(response.Body, cancel, in.StreamID, resolvedTier, model, reopen)
+		if useResponses {
+			go p.forwardResponsesStreamWithRetry(response.Body, cancel, in.StreamID, resolvedTier, model, reopen)
+		} else {
+			go p.forwardStreamWithRetry(response.Body, cancel, in.StreamID, resolvedTier, model, reopen)
+		}
 		return struct {
 			Headers http.Header `json:"headers,omitempty"`
 		}{headers}, nil
@@ -93,6 +118,9 @@ func (p *Plugin) execute(raw []byte, stream bool) (any, error) {
 	data, err := io.ReadAll(io.LimitReader(response.Body, maxResponseBytes+1))
 	if err != nil || len(data) > maxResponseBytes {
 		return nil, pluginabi.NewError("upstream_response", "Unable to read Step Plan response", http.StatusBadGateway)
+	}
+	if useResponses {
+		return pluginapi.ExecutorResponse{Payload: injectResponsesServiceTier(setResponseModel(data, model), resolvedTier), Headers: headers}, nil
 	}
 	return pluginapi.ExecutorResponse{Payload: injectResponseServiceTier(setResponseModel(data, model), resolvedTier), Headers: headers}, nil
 }

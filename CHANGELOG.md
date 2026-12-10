@@ -1,9 +1,10 @@
 # 更新日志
 
-## v0.1.10（2026-12-10）
+## v0.1.11（2026-12-10）
 
 - **修复压缩（compaction）后任务上下文丢失、模型像新会话一样重新问你要干什么**：插件现在会比对客户端原始请求与协议转换后的请求体，把转换阶段丢失的文本上下文（压缩摘要条目、`instructions` 等）补回消息列表，压缩后模型仍能继续当前任务。
 - **修复 xhigh / ultra 思考档位被本地直接拒绝**：科研专属渠道的 `/v1/models` 返回精简字段时，插件不再硬编码只暴露 low/medium/high/max，改为暴露官方完整档位（low/medium/high/xhigh/max/ultra）；同时允许零预算思考，消除 `thinking: budget zero not allowed` 告警。
+- **根治工具调用与推理档位冲突（新增 Responses 原生通道）**：插件现在声明并支持 `openai-response` 协议，科研专属与自定义端点的请求直接发往上游 `/v1/responses`，工具与推理档位可以共存，不再需要去掉推理档位重试；官方套餐通道仍走 chat，插件会把 Responses 请求降级翻译成 Chat Completions。
 - **修复工具调用被上游拒绝的两类 HTTP 400**：一是自动清洗 function 工具的顶层 JSON Schema（合并 oneOf/anyOf/allOf 变体并移除顶层 enum/const/not），避免 `Invalid schema for function ...`；二是当上游明确要求工具加推理档位必须走 `/v1/responses` 时，自动去掉推理档位重试一次。
 - **502 连不上时不再吞掉底层错误**：所有传输层失败现在都会带上原始错误（DNS / TCP / TLS / 代理），便于区分是端点抖动还是本机代理问题。
 - **流式输出被上游截断时自动重试**：在尚未向客户端输出任何事件前被截断的请求会自动重发（最多 2 次）；已输出内容后截断仍按错误上报，但错误信息会带上底层原因。
