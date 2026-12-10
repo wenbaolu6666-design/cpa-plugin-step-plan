@@ -1,9 +1,10 @@
 # 更新日志
 
-## v0.1.13（2026-12-11）
+## v0.1.14（2026-12-11）
 
 - **修复压缩（compaction）后任务上下文丢失、模型像新会话一样重新问你要干什么**：插件现在会比对客户端原始请求与协议转换后的请求体，把转换阶段丢失的文本上下文（压缩摘要条目、`instructions` 等）补回消息列表，压缩后模型仍能继续当前任务。
 - **修复 xhigh / ultra 思考档位被本地直接拒绝**：科研专属渠道的 `/v1/models` 返回精简字段时，插件不再硬编码只暴露 low/medium/high/max，改为暴露官方完整档位（low/medium/high/xhigh/max/ultra）；同时允许零预算思考，消除 `thinking: budget zero not allowed` 告警。
+- **修复压缩后任务丢失（会话检查点回注）**：已复现并定性——客户端压缩时把含任务的原始用户消息记在 retained_context 里，却不放进实际发送的 replacement_history，模型因此只看到 AGENTS.md 并反问要做什么。插件现在按会话缓存最近的用户任务原文（最多 3 条 / 16KB / 24 小时 / 256 会话），当同一会话的请求里没有任何 assistant 历史（说明历史被清空）时，把检查点作为标注来源的 system/developer 消息回注，模型即可继续原任务；正常带历史的请求不受影响。
 - **新增上下文丢失诊断（仅在异常时落盘）**：当某次请求体里没有任何用户任务时，向系统临时目录的 step-plan-context-diag.log 追加一行，记录会话 ID、原始请求条目数与用户条目数，用于区分“客户端压缩后未发送任务”与“协议转换丢弃任务”。正常请求不写盘。
 - **根治工具调用与推理档位冲突（新增 Responses 原生通道，已对科研端点实测）**：实测 `/v1/responses` 在 high / xhigh / max 三档下均能正常返回 `function_call`，且接受顶层 `oneOf` 工具 schema（严格 schema 校验只存在于 `/v1/chat/completions`），因此 Responses 通道原样透传工具 schema，不做扁平化。
 - **根治工具调用与推理档位冲突（新增 Responses 原生通道）**：插件现在声明并支持 `openai-response` 协议，科研专属与自定义端点的请求直接发往上游 `/v1/responses`，工具与推理档位可以共存，不再需要去掉推理档位重试；官方套餐通道仍走 chat，插件会把 Responses 请求降级翻译成 Chat Completions。
