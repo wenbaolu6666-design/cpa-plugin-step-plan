@@ -19,7 +19,7 @@ import (
 
 const (
 	ProviderID                = "step-plan-oauth"
-	Version                   = "0.1.20"
+	Version                   = "0.1.21"
 	modelID                   = "step-5"
 	modelPrefix               = "step-plan/"
 	modelAlias                = modelPrefix + modelID
@@ -54,8 +54,6 @@ type Plugin struct {
 	sessions            map[string]dashboardSession
 	campaignMu          sync.RWMutex
 	campaignStates      map[string]campaignGrantState
-	checkpointMu        sync.Mutex
-	checkpoints         map[string]taskCheckpoint
 }
 
 func NewPlugin(hostCall func(string, []byte) ([]byte, error)) *Plugin {

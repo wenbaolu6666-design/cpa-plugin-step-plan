@@ -73,9 +73,6 @@ func (p *Plugin) execute(raw []byte, stream bool) (any, error) {
 		rawBody = applyRequestGuards(rawBody, in.OriginalRequest, in.SourceFormat)
 	}
 	sessionID := extractCallerSessionID(in.Headers)
-	checkpointID := checkpointKey(in.Headers, in.Metadata)
-	rawBody = p.restoreTaskContext(checkpointID, rawBody, useResponses)
-	p.rememberTaskContext(checkpointID, rawBody, useResponses)
 	// 顶层执行预算设为 25 分钟，完整容纳 StepCode 官方 20 分钟高峰排队等待窗口与流式生成时长。
 	ctx, cancel := context.WithTimeout(p.ctx, 25*time.Minute)
 	send := func(sendCtx context.Context, payload []byte) (*http.Response, string, error) {
