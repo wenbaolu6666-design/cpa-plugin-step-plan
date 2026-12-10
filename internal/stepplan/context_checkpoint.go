@@ -215,3 +215,9 @@ func extractUserTexts(payload []byte, useResponses bool) []string {
 	}
 	return texts
 }
+
+// extractItemTextOnly 取出输入条目的纯文本，用于判断是否携带用户任务。
+func extractItemTextOnly(item map[string]any) string {
+	_, text := extractInputItemText(item)
+	return text
+}
