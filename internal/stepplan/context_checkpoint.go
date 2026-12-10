@@ -165,7 +165,7 @@ func extractUserTexts(payload []byte, useResponses bool) []string {
 			if !strings.EqualFold(role, "user") {
 				continue
 			}
-			if text := extractItemTextOnly(item); text != "" {
+			if text := extractItemTextOnly(item); text != "" && !strings.HasPrefix(text, "# AGENTS.md instructions") {
 				texts = append(texts, text)
 			}
 		}
@@ -181,7 +181,7 @@ func extractUserTexts(payload []byte, useResponses bool) []string {
 		}
 		var parts []string
 		collectGenericText(message["content"], &parts, 0)
-		if text := strings.TrimSpace(strings.Join(parts, "\n")); text != "" {
+		if text := strings.TrimSpace(strings.Join(parts, "\n")); text != "" && !strings.HasPrefix(text, "# AGENTS.md instructions") {
 			texts = append(texts, text)
 		}
 	}
