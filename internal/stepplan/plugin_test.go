@@ -111,13 +111,13 @@ func TestExecutorPreservesToolsAndEmitsNativeSSE(t *testing.T) {
 				t.Error("stream did not request usage")
 			}
 			w.Header().Set("Content-Type", "text/event-stream")
-			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"}}]}\r\n\r\n")
+			fmt.Fprint(w, "data: {\"model\":\"step-plan/step-3.7-flash\",\"choices\":[{\"delta\":{\"content\":\"OK\"}}]}\r\n\r\n")
 			fmt.Fprint(w, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10}}\n\n")
 			fmt.Fprint(w, "data: [DONE]\n\n")
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprint(w, `{"usage":{"prompt_tokens":7}}`)
+		fmt.Fprint(w, `{"model":"step-plan/step-3.7-flash","usage":{"prompt_tokens":7}}`)
 	}))
 	defer server.Close()
 	p := NewPlugin(func(method string, data []byte) ([]byte, error) {
@@ -146,6 +146,9 @@ func TestExecutorPreservesToolsAndEmitsNativeSSE(t *testing.T) {
 	if err != nil || !strings.Contains(string(got.(pluginapi.ExecutorResponse).Payload), `"prompt_tokens":7`) || !strings.Contains(string(got.(pluginapi.ExecutorResponse).Payload), `"service_tier":"campaign"`) {
 		t.Fatalf("normal completion failed or missing campaign tier: %v", err)
 	}
+	if payload := string(got.(pluginapi.ExecutorResponse).Payload); !strings.Contains(payload, `"model":"step-3.7-flash"`) || strings.Contains(payload, `"model":"step-plan/`) {
+		t.Fatalf("normal completion did not normalize response model: %s", payload)
+	}
 	if _, err := p.execute(request, true); err != nil {
 		t.Fatal(err)
 	}
@@ -157,6 +160,9 @@ func TestExecutorPreservesToolsAndEmitsNativeSSE(t *testing.T) {
 			}
 			if strings.Contains(got, `"prompt_tokens":10`) && !strings.Contains(got, `"service_tier":"campaign"`) {
 				t.Fatalf("expected usage SSE frame to carry campaign service_tier, got %q", got)
+			}
+			if strings.Contains(got, `"model":"step-plan/`) || (strings.Contains(got, `"choices"`) && !strings.Contains(got, `"model":"step-3.7-flash"`)) {
+				t.Fatalf("stream callback did not normalize response model: %q", got)
 			}
 		case <-time.After(3 * time.Second):
 			t.Fatal("timed out waiting for CPA stream callback")
@@ -183,6 +189,7 @@ func TestPlanQuotaShowsSubscriptionAndEmptyTopUp(t *testing.T) {
 	var balanceCalls atomic.Int32
 	var refreshCalls atomic.Int32
 	freshAccess := makeTestJWT("379874586525929472", time.Now().Add(30*time.Minute).Unix())
+	campaignExpiry := time.Now().Add(6 * 24 * time.Hour).Unix()
 	staleAccess := makeTestJWT("379874586525929472", time.Now().Add(10*time.Minute).Unix())
 	refreshTok := makeTestJWT("379874586525929472", time.Now().Add(24*time.Hour).Unix())
 
@@ -201,10 +208,10 @@ func TestPlanQuotaShowsSubscriptionAndEmptyTopUp(t *testing.T) {
 			if r.Method != http.MethodPost || r.Header.Get("Authorization") != "Bearer example-issued-key" || r.Header.Get("Connect-Protocol-Version") != "1" {
 				t.Error("incorrect campaign grants endpoint or headers")
 			}
-			fmt.Fprint(w, `{"status":1,"desc":"ok","total":{"credit_total":"200000000","credit_used":"0","credit_residual":"200000000"},"grants":[
-				{"series_code":"2026-1208","name":"200M","status":2,"credit_total":"200000000","credit_residual":"200000000","expire_at":"1796572799"},
+			fmt.Fprintf(w, `{"status":1,"desc":"ok","total":{"credit_total":"200000000","credit_used":"0","credit_residual":"200000000"},"grants":[
+				{"series_code":"2026-1208","name":"200M","status":2,"credit_total":"200000000","credit_residual":"200000000","expire_at":%d},
 				{"series_code":"2026-old","name":"old","status":4,"credit_total":"100","credit_residual":"0","expire_at":"1999999999"}
-			]}`)
+			]}`, campaignExpiry)
 		case passportRefreshPath:
 			refreshCalls.Add(1)
 			fmt.Fprintf(w, `{"accessToken":{"raw":%q,"mode":2,"duration":1800}}`, freshAccess)
@@ -252,7 +259,7 @@ func TestPlanQuotaShowsSubscriptionAndEmptyTopUp(t *testing.T) {
 	if len(rows) != 3 {
 		t.Fatalf("expected 3 buckets (campaign, subscription, topup), got %+v", rows)
 	}
-	if rows[0].Window != "活动额度（7天）" || rows[0].RemainingFraction != 1 || rows[0].ResetTime == "" || !strings.Contains(rows[0].Description, "已用 0 · 剩余 2亿 / 2亿 积分 · 到期 2026-12-06") {
+	if rows[0].Window != "活动额度（7天）" || rows[0].RemainingFraction != 1 || rows[0].ResetTime == "" || !strings.Contains(rows[0].Description, "已用 0 · 剩余 2亿 / 2亿 积分 · 到期 "+time.Unix(campaignExpiry, 0).In(cstZone).Format("2006-01-02")) {
 		t.Fatalf("incorrect campaign bucket: %+v", rows[0])
 	}
 	if rows[1].Window != "月度订阅额度" || rows[1].RemainingFraction != .75 || rows[1].ResetTime == "" || !strings.Contains(rows[1].Description, "已用 4亿 · 剩余 12亿 / 16亿 积分 · 有效期至 2026-12-26 19:53") {
@@ -323,9 +330,9 @@ func TestPlanQuotaDegradesGracefullyAndSupportsCampaignOnly(t *testing.T) {
 				return
 			}
 			if r.URL.Path == creditGrantsPath {
-				fmt.Fprint(w, `{"status":1,"total":{"credit_total":"50000000","credit_residual":"25000000"},"grants":[
-					{"status":2,"credit_total":"50000000","credit_residual":"25000000","expire_at":"1796572799"}
-				]}`)
+				fmt.Fprintf(w, `{"status":1,"total":{"credit_total":"50000000","credit_residual":"25000000"},"grants":[
+					{"status":2,"credit_total":"50000000","credit_residual":"25000000","expire_at":%d}
+				]}`, time.Now().Add(6*24*time.Hour).Unix())
 				return
 			}
 			http.NotFound(w, r)
@@ -498,7 +505,7 @@ func TestStandaloneResearchCardProvisionedViaPluginConfig(t *testing.T) {
 		case "/step_plan/v1/usage":
 			fmt.Fprint(w, `{"plan":{"name":"Token Plus"},"quota":{"credit_buckets":[{"type":"subscription","total":"100","remaining":"60"}]}}`)
 		case creditGrantsPath:
-			fmt.Fprint(w, `{"status":1,"total":{"credit_total":"200","credit_residual":"200"},"grants":[{"status":2,"credit_total":"200","credit_residual":"200","expire_at":"1796572799"}]}`)
+			fmt.Fprintf(w, `{"status":1,"total":{"credit_total":"200","credit_residual":"200"},"grants":[{"status":2,"credit_total":"200","credit_residual":"200","expire_at":%d}]}`, time.Now().Add(6*24*time.Hour).Unix())
 		default:
 			http.NotFound(w, r)
 		}
@@ -649,7 +656,7 @@ func TestStandaloneResearchCardProvisionedViaPluginConfig(t *testing.T) {
 		},
 	}), false)
 	if err != nil || !strings.Contains(string(subResp.(pluginapi.ExecutorResponse).Payload), `"service_tier":"campaign"`) {
-		t.Fatalf("execute step-5 failed or missing campaign service_tier: %v", err)
+		t.Fatalf("execute step-5 failed or missing campaign service_tier: err=%v payload=%s", err, subResp)
 	}
 	resResp, err := p.execute(marshal(t, executionRequest{
 		ExecutorRequest: pluginapi.ExecutorRequest{

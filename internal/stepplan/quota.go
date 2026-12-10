@@ -168,7 +168,7 @@ func (p *Plugin) readURLJSON(fullURL, key string, out any) error {
 	req.Header.Set("Accept", "application/json")
 	resp, err := p.client.Do(req)
 	if err != nil {
-		return pluginabi.NewError("upstream_transport", "Unable to reach Step Plan endpoint", http.StatusBadGateway)
+		return pluginabi.NewError("upstream_transport", "Unable to reach Step Plan endpoint: "+err.Error(), http.StatusBadGateway)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -195,7 +195,7 @@ func (p *Plugin) readDashboardJSON(path, key string, out any) error {
 	req.Header.Set("Connect-Protocol-Version", "1")
 	resp, err := p.client.Do(req)
 	if err != nil {
-		return pluginabi.NewError("upstream_transport", "Unable to reach Step Plan dashboard"+path, http.StatusBadGateway)
+		return pluginabi.NewError("upstream_transport", "Unable to reach Step Plan dashboard"+path+": "+err.Error(), http.StatusBadGateway)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {

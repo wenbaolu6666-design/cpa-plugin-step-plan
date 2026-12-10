@@ -89,7 +89,7 @@ func (p *Plugin) appendCatalogModels(dest *[]pluginapi.ModelInfo, seen map[strin
 			}
 			vision = true
 			if len(efforts) == 0 {
-				efforts = []string{"low", "medium", "high", "max"}
+				efforts = []string{"low", "medium", "high", "xhigh", "max", "ultra"}
 			}
 		}
 
@@ -103,7 +103,7 @@ func (p *Plugin) appendCatalogModels(dest *[]pluginapi.ModelInfo, seen map[strin
 			row.SupportedInputModalities = append(row.SupportedInputModalities, "IMAGE", "VIDEO")
 		}
 		if len(efforts) > 0 {
-			row.Thinking = &pluginapi.ThinkingSupport{Levels: efforts}
+			row.Thinking = &pluginapi.ThinkingSupport{Levels: efforts, ZeroAllowed: true}
 		}
 		*dest = append(*dest, row)
 	}

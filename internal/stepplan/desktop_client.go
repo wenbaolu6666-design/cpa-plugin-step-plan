@@ -355,7 +355,7 @@ func (p *Plugin) doCompletionWithStepQueue(
 
 	resp, err := sendOnce()
 	if err != nil {
-		return nil, pluginabi.NewError("upstream_transport", "Unable to reach Step Plan model endpoint", http.StatusBadGateway)
+		return nil, pluginabi.NewError("upstream_transport", "Unable to reach Step Plan model endpoint: "+err.Error(), http.StatusBadGateway)
 	}
 	if queueEndpoint == "" || queueID == "" {
 		return resp, nil
@@ -457,7 +457,7 @@ func (p *Plugin) doCompletionWithStepQueue(
 				if ctx.Err() == nil {
 					leaveQueue()
 				}
-				return nil, pluginabi.NewError("upstream_transport", "Unable to reach Step Plan model endpoint", http.StatusBadGateway)
+				return nil, pluginabi.NewError("upstream_transport", "Unable to reach Step Plan model endpoint: "+retryErr.Error(), http.StatusBadGateway)
 			}
 			retryState := readQueueResponseState(retryResp)
 			if retryState == "closed" {

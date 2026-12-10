@@ -56,17 +56,34 @@ func (p *Plugin) execute(raw []byte, stream bool) (any, error) {
 	if err != nil {
 		return nil, pluginabi.NewError("invalid_request", err.Error(), http.StatusBadRequest)
 	}
+	rawBody = applyRequestGuards(rawBody, in.OriginalRequest, in.SourceFormat)
 	sessionID := extractCallerSessionID(in.Headers)
 	// 顶层执行预算设为 25 分钟，完整容纳 StepCode 官方 20 分钟高峰排队等待窗口与流式生成时长。
 	ctx, cancel := context.WithTimeout(p.ctx, 25*time.Minute)
-	response, resolvedTier, err := p.openCompletion(ctx, targetBase, targetKey, rawBody, stream, isOfficialPlan, sessionID)
+	requestPayload := rawBody
+	response, resolvedTier, err := p.openCompletion(ctx, targetBase, targetKey, requestPayload, stream, isOfficialPlan, sessionID)
+	if err != nil && requiresNoReasoningEffortWithTools(err) {
+		if retryBody, ok := bodyWithoutReasoningEffort(requestPayload); ok {
+			requestPayload = retryBody
+			response, resolvedTier, err = p.openCompletion(ctx, targetBase, targetKey, requestPayload, stream, isOfficialPlan, sessionID)
+		}
+	}
 	if err != nil {
 		cancel()
 		return nil, err
 	}
 	headers := responseHeaders(response.Header)
 	if stream {
-		go p.forwardStream(response.Body, cancel, in.StreamID, resolvedTier)
+		reopen := func() (*http.Response, string, context.CancelFunc, error) {
+			retryCtx, retryCancel := context.WithTimeout(p.ctx, 25*time.Minute)
+			retryResp, retryTier, retryErr := p.openCompletion(retryCtx, targetBase, targetKey, requestPayload, stream, isOfficialPlan, sessionID)
+			if retryErr != nil {
+				retryCancel()
+				return nil, "", nil, retryErr
+			}
+			return retryResp, retryTier, retryCancel, nil
+		}
+		go p.forwardStreamWithRetry(response.Body, cancel, in.StreamID, resolvedTier, model, reopen)
 		return struct {
 			Headers http.Header `json:"headers,omitempty"`
 		}{headers}, nil
@@ -77,7 +94,7 @@ func (p *Plugin) execute(raw []byte, stream bool) (any, error) {
 	if err != nil || len(data) > maxResponseBytes {
 		return nil, pluginabi.NewError("upstream_response", "Unable to read Step Plan response", http.StatusBadGateway)
 	}
-	return pluginapi.ExecutorResponse{Payload: injectResponseServiceTier(data, resolvedTier), Headers: headers}, nil
+	return pluginapi.ExecutorResponse{Payload: injectResponseServiceTier(setResponseModel(data, model), resolvedTier), Headers: headers}, nil
 }
 
 func requestBody(raw []byte, model string, stream bool) ([]byte, error) {
@@ -218,7 +235,7 @@ func (p *Plugin) sendStandardCompletion(
 	}
 	response, err := p.client.Do(req)
 	if err != nil {
-		return nil, pluginabi.NewError("upstream_transport", "Unable to reach Step Plan model endpoint", http.StatusBadGateway)
+		return nil, pluginabi.NewError("upstream_transport", "Unable to reach Step Plan model endpoint: "+err.Error(), http.StatusBadGateway)
 	}
 	return validateCompletionResponse(response, stream)
 }
@@ -298,6 +315,56 @@ func injectResponseServiceTier(payload []byte, tier string) []byte {
 	return updated
 }
 
+// setResponseModel 将 OpenAI 兼容响应体中的 model 归一为实际基础模型。
+func setResponseModel(payload []byte, model string) []byte {
+	if model == "" || len(payload) == 0 {
+		return payload
+	}
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(payload, &obj) != nil || obj == nil {
+		return payload
+	}
+	encoded, err := json.Marshal(model)
+	if err != nil {
+		return payload
+	}
+	obj["model"] = encoded
+	updated, err := json.Marshal(obj)
+	if err != nil {
+		return payload
+	}
+	return updated
+}
+
+// injectSSEEventResponseModel 将 SSE JSON 数据事件中的 model 归一为实际基础模型。
+func injectSSEEventResponseModel(eventBytes []byte, model string) ([]byte, bool) {
+	if model == "" || len(eventBytes) == 0 {
+		return eventBytes, false
+	}
+	lines := bytes.Split(eventBytes, []byte("\n"))
+	modified := false
+	for i, line := range lines {
+		trimmed := bytes.TrimSpace(line)
+		payload, ok := bytes.CutPrefix(trimmed, []byte("data:"))
+		if !ok {
+			continue
+		}
+		jsonPart := bytes.TrimSpace(payload)
+		if len(jsonPart) == 0 || jsonPart[0] != '{' {
+			continue
+		}
+		updated := setResponseModel(jsonPart, model)
+		if !bytes.Equal(updated, jsonPart) {
+			lines[i] = append([]byte("data: "), updated...)
+			modified = true
+		}
+	}
+	if !modified {
+		return eventBytes, false
+	}
+	return bytes.Join(lines, []byte("\n")), true
+}
+
 // injectSSEEventServiceTier 仅对首个 JSON 数据事件及携带 usage 的收尾事件注入 service_tier，中间流式增量零解析直通。
 func injectSSEEventServiceTier(eventBytes []byte, tier string) ([]byte, bool) {
 	if tier == "" || len(eventBytes) == 0 {
@@ -327,21 +394,41 @@ func injectSSEEventServiceTier(eventBytes []byte, tier string) ([]byte, bool) {
 	return bytes.Join(lines, []byte("\n")), true
 }
 
-func (p *Plugin) forwardStream(body io.ReadCloser, cancel context.CancelFunc, id, resolvedTier string) {
-	defer cancel()
-	defer body.Close()
-	err := streamEvents(body, resolvedTier, func(chunk []byte) error {
-		return p.call(pluginabi.MethodHostStreamEmit, map[string]any{"stream_id": id, "payload": chunk})
-	})
-	end := map[string]any{"stream_id": id}
-	if err != nil {
-		detail := pluginabi.NewError("upstream_stream", "Step Plan stream ended before completion", http.StatusBadGateway)
-		end["error"], end["error_detail"] = detail.Message, detail
+func (p *Plugin) forwardStreamWithRetry(
+	body io.ReadCloser,
+	cancel context.CancelFunc,
+	id, resolvedTier, responseModel string,
+	reopen func() (*http.Response, string, context.CancelFunc, error),
+) {
+	emitted := false
+	for attempt := 0; ; attempt++ {
+		err := streamEvents(body, resolvedTier, responseModel, func(chunk []byte) error {
+			if emitErr := p.call(pluginabi.MethodHostStreamEmit, map[string]any{"stream_id": id, "payload": chunk}); emitErr != nil {
+				return emitErr
+			}
+			emitted = true
+			return nil
+		})
+		_ = body.Close()
+		cancel()
+		if err == nil {
+			_ = p.call(pluginabi.MethodHostStreamClose, map[string]any{"stream_id": id})
+			return
+		}
+		if !emitted && attempt < maxStreamRetries && reopen != nil {
+			retryResp, retryTier, retryCancel, retryErr := reopen()
+			if retryErr == nil && retryResp != nil {
+				body, cancel, resolvedTier = retryResp.Body, retryCancel, retryTier
+				continue
+			}
+		}
+		detail := pluginabi.NewError("upstream_stream", "Step Plan stream ended before completion: "+err.Error(), http.StatusBadGateway)
+		_ = p.call(pluginabi.MethodHostStreamClose, map[string]any{"stream_id": id, "error": detail.Message, "error_detail": detail})
+		return
 	}
-	_ = p.call(pluginabi.MethodHostStreamClose, end)
 }
 
-func streamEvents(body io.Reader, resolvedTier string, emit func([]byte) error) error {
+func streamEvents(body io.Reader, resolvedTier, responseModel string, emit func([]byte) error) error {
 	scanner := bufio.NewScanner(body)
 	scanner.Buffer(make([]byte, 32<<10), maxResponseBytes)
 	var (
@@ -354,6 +441,13 @@ func streamEvents(body io.Reader, resolvedTier string, emit func([]byte) error) 
 			return nil
 		}
 		chunk := event.Bytes()
+		if responseModel != "" {
+			if updated, ok := injectSSEEventResponseModel(chunk, responseModel); ok {
+				chunk = updated
+				event.Reset()
+				event.Write(chunk)
+			}
+		}
 		hasUsage := bytes.Contains(chunk, []byte(`"usage":`))
 		if hasUsage || (bytes.Contains(chunk, []byte(`"finish_reason":`)) && !bytes.Contains(chunk, []byte(`"finish_reason":null`))) {
 			sawCompleted = true
