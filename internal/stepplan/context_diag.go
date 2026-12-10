@@ -13,14 +13,19 @@ import (
 const contextDiagFile = "step-plan-context-diag.log"
 
 // diagnoseContextLoss 在请求体里没有任何用户任务时记录一行诊断，正常请求零开销、零落盘。
-func diagnoseContextLoss(original []byte, payload []byte, useResponses bool, sessionID string) {
+func (p *Plugin) diagnoseContextLoss(original []byte, payload []byte, useResponses bool, sessionID string) {
 	payloadUsers := countPayloadUserTurns(payload, useResponses)
-	if payloadUsers > 0 {
+	assistantTurns := countAssistantTurns(payload, useResponses)
+	p.checkpointMu.Lock()
+	_, hasCheckpoint := p.checkpoints[sessionID]
+	checkpointCount := len(p.checkpoints)
+	p.checkpointMu.Unlock()
+	if payloadUsers > 0 && assistantTurns > 0 {
 		return
 	}
 	originalItems, originalUsers := countOriginalInput(original)
-	line := fmt.Sprintf("%s session=%s responses=%t payload_user_turns=0 original_items=%d original_user_items=%d payload_bytes=%d original_bytes=%d\n",
-		time.Now().Format(time.RFC3339Nano), sessionID, useResponses, originalItems, originalUsers, len(payload), len(original))
+	line := fmt.Sprintf("%s session=%q responses=%t payload_user_turns=%d assistant_turns=%d original_items=%d original_user_items=%d has_checkpoint=%t checkpoints=%d payload_bytes=%d original_bytes=%d\n",
+		time.Now().Format(time.RFC3339Nano), sessionID, useResponses, payloadUsers, assistantTurns, originalItems, originalUsers, hasCheckpoint, checkpointCount, len(payload), len(original))
 	path := filepath.Join(os.TempDir(), contextDiagFile)
 	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
