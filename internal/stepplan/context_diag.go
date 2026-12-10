@@ -38,7 +38,8 @@ func countPayloadUserTurns(payload []byte, useResponses bool) int {
 	if useResponses {
 		count := 0
 		for _, item := range decodeInputItems(body["input"]) {
-			if strings.EqualFold(rawString(item["role"]), "user") && extractItemTextOnly(item) != "" {
+			role, _ := item["role"].(string)
+			if strings.EqualFold(role, "user") && extractItemTextOnly(item) != "" {
 				count++
 			}
 		}
@@ -68,7 +69,8 @@ func countOriginalInput(original []byte) (int, int) {
 	items := decodeInputItems(probe["input"])
 	users := 0
 	for _, item := range items {
-		if strings.EqualFold(rawString(item["role"]), "user") {
+		role, _ := item["role"].(string)
+		if strings.EqualFold(role, "user") {
 			users++
 		}
 	}
