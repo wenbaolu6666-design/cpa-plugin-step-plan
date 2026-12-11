@@ -18,9 +18,9 @@ import (
 )
 
 const (
-	ProviderID                = "step-plan-oauth"
-	PluginName                = "Step Plan OAuth"
-	Version                   = "0.1.23"
+	ProviderID                = "step"
+	OAuthProviderID           = "step-plan-oauth"
+	PluginName                = "Step OAuth"
 	modelID                   = "step-5"
 	modelPrefix               = "step-plan/"
 	modelAlias                = modelPrefix + modelID
@@ -29,6 +29,8 @@ const (
 	stepDesktopClientName     = "stepcode-desktop"
 	defaultStepDesktopVersion = "1.0.2"
 )
+
+var Version = "0.1.24"
 
 var modelIDPattern = regexp.MustCompile("^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
@@ -126,17 +128,17 @@ func (p *Plugin) HandleMethod(method string, raw []byte) (any, error) {
 		return struct{}{}, nil
 	case pluginabi.MethodAuthIdentifier:
 		return map[string]any{
-			"identifier": ProviderID, "identifiers": []string{ProviderID},
-			"credential_providers": []string{ProviderID},
-			"entries":              []pluginapi.AuthProviderEntry{{Identifier: ProviderID, Name: "Step Plan", Logo: logoURL}},
+			"identifier": OAuthProviderID, "identifiers": []string{OAuthProviderID},
+			"credential_providers": []string{ProviderID, OAuthProviderID},
+			"entries":              []pluginapi.AuthProviderEntry{{Identifier: OAuthProviderID, Name: "Step", Logo: logoURL}},
 		}, nil
 	case pluginabi.MethodExecutorIdentifier, pluginabi.MethodQuotaIdentifier:
 		return map[string]any{
-			"identifier": ProviderID, "identifiers": []string{ProviderID},
-			"credential_providers": []string{ProviderID},
+			"identifier": ProviderID, "identifiers": []string{ProviderID, OAuthProviderID},
+			"credential_providers": []string{ProviderID, OAuthProviderID},
 		}, nil
 	case pluginabi.MethodQuotaDescribe:
-		return pluginapi.QuotaDescribeResponse{SupportedProviders: []string{ProviderID}, DisplayName: "Step Plan"}, nil
+		return pluginapi.QuotaDescribeResponse{SupportedProviders: []string{ProviderID, OAuthProviderID}, DisplayName: "Step Plan"}, nil
 	case pluginabi.MethodQuotaFetch:
 		return p.quotaForAuth(raw)
 	case pluginabi.MethodAuthLoginStart:

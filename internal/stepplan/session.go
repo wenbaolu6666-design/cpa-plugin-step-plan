@@ -145,6 +145,8 @@ func (p *Plugin) discoverLocalDashboardSession(accountID, hostAuthDir string) (d
 	}
 	if strings.TrimSpace(hostAuthDir) != "" {
 		matches, _ := filepath.Glob(filepath.Join(hostAuthDir, "step2api*.json"))
+		studioFiles, _ := filepath.Glob(filepath.Join(hostAuthDir, "step-studio-*.json"))
+		matches = append(matches, studioFiles...)
 		for _, path := range matches {
 			data, err := os.ReadFile(path)
 			if err != nil {

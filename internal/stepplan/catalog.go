@@ -40,7 +40,7 @@ func (p *Plugin) modelsForAuth(raw []byte) (pluginapi.ModelResponse, error) {
 		return out, err
 	}
 	key := readKey(req.StorageJSON, req.Metadata)
-	if req.AuthProvider != ProviderID || key == "" {
+	if !requirePlanCredential(req.AuthProvider, key) {
 		return out, nil
 	}
 	opts := p.resolveCredentialOptions(req.StorageJSON, req.Metadata)
@@ -111,5 +111,6 @@ func (p *Plugin) appendCatalogModels(dest *[]pluginapi.ModelInfo, seen map[strin
 }
 
 func requirePlanCredential(provider, key string) bool {
-	return strings.EqualFold(strings.TrimSpace(provider), ProviderID) && key != ""
+	provider = strings.TrimSpace(provider)
+	return key != "" && (strings.EqualFold(provider, ProviderID) || strings.EqualFold(provider, OAuthProviderID))
 }

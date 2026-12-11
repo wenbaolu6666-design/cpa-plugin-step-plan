@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"strings"
@@ -91,7 +92,7 @@ func (p *Plugin) startLogin() (pluginapi.AuthLoginStartResponse, error) {
 	p.logins[state] = session
 	p.loginsMu.Unlock()
 	return pluginapi.AuthLoginStartResponse{
-		Provider: ProviderID,
+		Provider: OAuthProviderID,
 		URL:      p.authBase + "/cli-login-remote?" + url.Values{"flow_id": {resp.FlowID}}.Encode(),
 		State:    state, ExpiresAt: expires,
 	}, nil
@@ -159,7 +160,7 @@ func (p *Plugin) pollLogin(state string) (pluginapi.AuthLoginPollResponse, error
 		}
 		sum := sha256.Sum256([]byte(identity))
 		out = loginStatus(pluginapi.AuthLoginStatusSuccess, "Step Plan authorization complete")
-		out.Auth = authData(ProviderID+"-"+hex.EncodeToString(sum[:12]), key)
+		out.Auth = authData(OAuthProviderID+"-"+hex.EncodeToString(sum[:12]), key)
 		if uid := strings.TrimSpace(resp.UID); uid != "" && !strings.ContainsAny(uid, "\r\n") {
 			out.Auth.Metadata["uid"] = uid
 		}
@@ -185,14 +186,19 @@ func loginStatus(status pluginapi.AuthLoginStatus, message string) pluginapi.Aut
 
 func authData(id, key string) pluginapi.AuthData {
 	return pluginapi.AuthData{
-		Provider: ProviderID, ID: id, FileName: id + ".json", Label: "Step Plan",
+		Provider: ProviderID, ID: id, FileName: stepCredentialFileName(id), Label: "Step Plan",
 		Metadata: map[string]any{
-			"type": ProviderID, "provider": ProviderID, "oauth_provider": ProviderID,
+			"type": ProviderID, "provider": ProviderID, "oauth_provider": OAuthProviderID,
 			"auth_kind": "oauth", "account_id": id, "api_key": key,
 		},
-		Attributes:       map[string]string{"oauth_provider": ProviderID},
+		Attributes:       map[string]string{"oauth_provider": OAuthProviderID},
 		NextRefreshAfter: noRefreshBefore(),
 	}
+}
+
+func stepCredentialFileName(id string) string {
+	id = strings.TrimPrefix(id, OAuthProviderID+"-")
+	return ProviderID + "-" + strings.TrimPrefix(id, ProviderID+"-") + ".json"
 }
 
 func parseAuth(raw []byte) (pluginapi.AuthParseResponse, error) {
@@ -201,7 +207,7 @@ func parseAuth(raw []byte) (pluginapi.AuthParseResponse, error) {
 		return pluginapi.AuthParseResponse{}, err
 	}
 	var file credential
-	if json.Unmarshal(req.RawJSON, &file) != nil || file.Type != ProviderID {
+	if json.Unmarshal(req.RawJSON, &file) != nil || !requirePlanCredential(file.Type, file.Key) {
 		return pluginapi.AuthParseResponse{}, nil
 	}
 	key := readKey(req.RawJSON, nil)
@@ -212,7 +218,7 @@ func parseAuth(raw []byte) (pluginapi.AuthParseResponse, error) {
 	if accountID == "" {
 		// 支持手动导入未显式填写 account_id 的凭据文件，基于密钥哈希自动生成稳定标识。
 		sum := sha256.Sum256([]byte(key))
-		accountID = ProviderID + "-" + hex.EncodeToString(sum[:12])
+		accountID = OAuthProviderID + "-" + hex.EncodeToString(sum[:12])
 	} else if !flowIDPattern.MatchString(accountID) {
 		return pluginapi.AuthParseResponse{}, nil
 	}
@@ -221,6 +227,9 @@ func parseAuth(raw []byte) (pluginapi.AuthParseResponse, error) {
 		return pluginapi.AuthParseResponse{}, err
 	}
 	auth := authData(accountID, key)
+	if name := strings.TrimSpace(req.FileName); name != "" {
+		auth.FileName = filepath.Base(name)
+	}
 	if customLabel := strings.TrimSpace(file.Label); customLabel != "" && !strings.ContainsAny(customLabel, "\r\n") {
 		auth.Label = customLabel
 	}
@@ -250,7 +259,7 @@ func readKey(storage []byte, metadata map[string]any) string {
 	key, _ := metadata["api_key"].(string)
 	if strings.TrimSpace(key) == "" {
 		var file credential
-		if json.Unmarshal(storage, &file) == nil && file.Type == ProviderID {
+		if json.Unmarshal(storage, &file) == nil && requirePlanCredential(file.Type, file.Key) {
 			key = file.Key
 		}
 	}

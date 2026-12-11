@@ -67,7 +67,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          version="$(sed -n 's/^[[:space:]]*Version[[:space:]]*=[[:space:]]*"\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)".*/\1/p' internal/stepplan/plugin.go)"
+          version="$(sed -n 's/^[[:space:]]*var[[:space:]][[:space:]]*Version[[:space:]]*=[[:space:]]*"\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)".*/\1/p' internal/stepplan/plugin.go)"
           if [[ -z "$version" ]]; then
             echo "Plugin release version was not found" >&2
             exit 1
@@ -84,12 +84,12 @@ jobs:
             export CGO_LDFLAGS="-arch $darwin_arch -mmacosx-version-min=13.0"
           fi
           mkdir -p out
-          dll="step-plan-oauth.$LIB_EXTENSION"
+          dll="step-oauth.$LIB_EXTENSION"
           go build -buildmode=c-shared -trimpath -ldflags="-s -w" -o "out/$dll" ./cmd/step-plan-plugin
-          asset="step-plan-oauth_${version}_${TARGET_OS}_${TARGET_ARCH}.zip"
+          asset="step-oauth_${version}_${TARGET_OS}_${TARGET_ARCH}.zip"
           (cd out && python -m zipfile -c "$asset" "$dll")
       - uses: actions/upload-artifact@v4
         with:
-          name: step-plan-oauth-${{ matrix.target }}-${{ matrix.arch }}
+          name: step-oauth-${{ matrix.target }}-${{ matrix.arch }}
           path: out/*.zip
           if-no-files-found: error

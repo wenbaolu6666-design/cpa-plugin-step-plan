@@ -42,7 +42,7 @@ func (rc researchConfig) accountID() string {
 		return ""
 	}
 	sum := sha256.Sum256([]byte(strings.TrimSpace(rc.APIKey)))
-	return ProviderID + "-" + hex.EncodeToString(sum[:12])
+	return OAuthProviderID + "-" + hex.EncodeToString(sum[:12])
 }
 
 func (rc researchConfig) fileName() string {
@@ -50,7 +50,7 @@ func (rc researchConfig) fileName() string {
 	if id == "" {
 		return ""
 	}
-	return id + ".json"
+	return stepCredentialFileName(id)
 }
 
 func (rc researchConfig) signature() string {
@@ -293,10 +293,19 @@ func (p *Plugin) ensureResearchCredentialSynced() error {
 	}
 
 	var existing map[string]any
+	legacyFileName := accountID + ".json"
 	for _, entry := range listResp.Files {
-		if !strings.EqualFold(strings.TrimSpace(entry.Name), fileName) {
+		if strings.EqualFold(strings.TrimSpace(entry.Name), fileName) {
+			legacyFileName = ""
+			break
+		}
+	}
+	for _, entry := range listResp.Files {
+		name := strings.TrimSpace(entry.Name)
+		if !strings.EqualFold(name, fileName) && (legacyFileName == "" || !strings.EqualFold(name, legacyFileName)) {
 			continue
 		}
+		fileName = name
 		if idx := strings.TrimSpace(entry.AuthIndex); idx != "" {
 			var getResp struct {
 				JSON json.RawMessage `json:"json"`
@@ -324,7 +333,7 @@ func (p *Plugin) ensureResearchCredentialSynced() error {
 	}
 	doc["type"] = ProviderID
 	doc["provider"] = ProviderID
-	doc["oauth_provider"] = ProviderID
+	doc["oauth_provider"] = OAuthProviderID
 	doc["auth_kind"] = "oauth"
 	doc["account_id"] = accountID
 	doc["api_key"] = rcfg.APIKey
