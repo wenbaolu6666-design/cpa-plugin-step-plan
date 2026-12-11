@@ -122,6 +122,7 @@ func (p *Plugin) execute(raw []byte, stream bool) (any, error) {
 	if useResponses {
 		return pluginapi.ExecutorResponse{Payload: injectResponsesServiceTier(setResponseModel(data, model), resolvedTier), Headers: headers}, nil
 	}
+	data = sanitizeChatCompletion(data)
 	return pluginapi.ExecutorResponse{Payload: injectResponseServiceTier(setResponseModel(data, model), resolvedTier), Headers: headers}, nil
 }
 
@@ -463,12 +464,18 @@ func streamEvents(body io.Reader, resolvedTier, responseModel string, emit func(
 		event        bytes.Buffer
 		sawCompleted bool
 		taggedFirst  bool
+		annotation   = newAnnotationFilter()
 	)
 	flushEvent := func() error {
 		if event.Len() == 0 {
 			return nil
 		}
 		chunk := event.Bytes()
+		if updated, ok := sanitizeChatSSEChunk(chunk, annotation); ok {
+			chunk = updated
+			event.Reset()
+			event.Write(chunk)
+		}
 		if responseModel != "" {
 			if updated, ok := injectSSEEventResponseModel(chunk, responseModel); ok {
 				chunk = updated
@@ -496,10 +503,20 @@ func streamEvents(body io.Reader, resolvedTier, responseModel string, emit func(
 		event.Reset()
 		return nil
 	}
+	flushAnnotation := func() error {
+		pending := annotation.flush()
+		if pending == "" {
+			return nil
+		}
+		return emit(annotationChatChunk(pending))
+	}
 	for scanner.Scan() {
 		line := scanner.Bytes()
 		if payload, ok := bytes.CutPrefix(line, []byte("data:")); ok && bytes.Equal(bytes.TrimSpace(payload), []byte("[DONE]")) {
 			if err := flushEvent(); err != nil {
+				return err
+			}
+			if err := flushAnnotation(); err != nil {
 				return err
 			}
 			return nil
@@ -520,6 +537,9 @@ func streamEvents(body io.Reader, resolvedTier, responseModel string, emit func(
 		return err
 	}
 	if err := flushEvent(); err != nil {
+		return err
+	}
+	if err := flushAnnotation(); err != nil {
 		return err
 	}
 	// 兼容部分网关在发送完终止 chunk 与 usage 后直接正常关闭连接而不附带 [DONE] 的情形。
