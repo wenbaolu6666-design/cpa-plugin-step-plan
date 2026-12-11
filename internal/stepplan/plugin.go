@@ -19,7 +19,8 @@ import (
 
 const (
 	ProviderID                = "step-plan-oauth"
-	Version                   = "0.1.21"
+	PluginName                = "Step Plan OAuth"
+	Version                   = "0.1.22"
 	modelID                   = "step-5"
 	modelPrefix               = "step-plan/"
 	modelAlias                = modelPrefix + modelID
@@ -107,7 +108,7 @@ func (p *Plugin) HandleMethod(method string, raw []byte) (any, error) {
 		return map[string]any{
 			"schema_version": pluginabi.SchemaVersion,
 			"metadata": pluginapi.Metadata{
-				Name: ProviderID, Version: Version, Author: "wenbaolu6666-design", Logo: logoURL,
+				Name: PluginName, Version: Version, Author: "wenbaolu6666-design", Logo: logoURL,
 				GitHubRepository: "https://github.com/wenbaolu6666-design/cpa-plugin-step-plan",
 				ConfigFields:     pluginConfigFields(),
 			},
