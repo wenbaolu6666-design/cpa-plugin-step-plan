@@ -176,6 +176,10 @@ func responsesEventTerminates(chunk []byte) bool {
 
 // injectResponsesEventFields 仅对携带 response 对象的事件归一模型名与成交渠道，增量事件零解析直通。
 func injectResponsesEventFields(eventBytes []byte, tier, responseModel string) ([]byte, bool) {
+	return adaptResponsesEventFields(eventBytes, tier, responseModel, false)
+}
+
+func adaptResponsesEventFields(eventBytes []byte, tier, responseModel string, replaceTier bool) ([]byte, bool) {
 	if len(eventBytes) == 0 || (tier == "" && responseModel == "") {
 		return eventBytes, false
 	}
@@ -215,7 +219,7 @@ func injectResponsesEventFields(eventBytes []byte, tier, responseModel string) (
 		}
 		if tier != "" {
 			needTier := true
-			if rawTier, ok := responseObj["service_tier"]; ok {
+			if rawTier, ok := responseObj["service_tier"]; ok && !replaceTier {
 				var existing string
 				if json.Unmarshal(rawTier, &existing) == nil && strings.TrimSpace(existing) != "" {
 					needTier = false
@@ -251,6 +255,10 @@ func injectResponsesEventFields(eventBytes []byte, tier, responseModel string) (
 
 // injectResponsesServiceTier 为非流式 Responses 响应补齐成交渠道标识。
 func injectResponsesServiceTier(payload []byte, tier string) []byte {
+	return adaptResponsesServiceTier(payload, tier, false)
+}
+
+func adaptResponsesServiceTier(payload []byte, tier string, replaceTier bool) []byte {
 	if tier == "" || len(payload) == 0 {
 		return payload
 	}
@@ -258,7 +266,7 @@ func injectResponsesServiceTier(payload []byte, tier string) []byte {
 	if json.Unmarshal(payload, &obj) != nil || obj == nil {
 		return payload
 	}
-	if rawTier, exists := obj["service_tier"]; exists {
+	if rawTier, exists := obj["service_tier"]; exists && !replaceTier {
 		var existing string
 		if json.Unmarshal(rawTier, &existing) == nil && strings.TrimSpace(existing) != "" {
 			return payload

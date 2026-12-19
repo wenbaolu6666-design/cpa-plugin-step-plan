@@ -106,6 +106,8 @@ func (p *Plugin) execute(raw []byte, stream bool) (any, error) {
 		}
 		if useResponses {
 			go p.forwardResponsesStreamWithRetry(response.Body, cancel, in.StreamID, resolvedTier, model, reopen)
+		} else if clientUsesResponses {
+			go p.forwardChatAsResponses(ctx, response.Body, cancel, in.StreamID, resolvedTier, model, in.Payload, requestPayload)
 		} else {
 			go p.forwardStreamWithRetry(response.Body, cancel, in.StreamID, resolvedTier, model, reopen)
 		}
@@ -123,6 +125,13 @@ func (p *Plugin) execute(raw []byte, stream bool) (any, error) {
 		return pluginapi.ExecutorResponse{Payload: injectResponsesServiceTier(setResponseModel(data, model), resolvedTier), Headers: headers}, nil
 	}
 	data = sanitizeChatCompletion(data)
+	if clientUsesResponses {
+		data, err = chatReplyAsResponses(ctx, data, model, resolvedTier, in.Payload, requestPayload)
+		if err != nil {
+			return nil, pluginabi.NewError("upstream_response", "Step Plan Chat-to-Responses conversion failed: "+err.Error(), http.StatusBadGateway)
+		}
+		return pluginapi.ExecutorResponse{Payload: data, Headers: headers}, nil
+	}
 	return pluginapi.ExecutorResponse{Payload: injectResponseServiceTier(setResponseModel(data, model), resolvedTier), Headers: headers}, nil
 }
 

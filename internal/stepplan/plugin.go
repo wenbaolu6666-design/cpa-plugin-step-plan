@@ -30,7 +30,7 @@ const (
 	defaultStepDesktopVersion = "1.0.2"
 )
 
-var Version = "0.1.24"
+var Version = "0.1.25"
 
 var modelIDPattern = regexp.MustCompile("^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
