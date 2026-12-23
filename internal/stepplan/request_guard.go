@@ -21,6 +21,7 @@ const (
 
 // skippedInputItemTypes 列出协议转换阶段本就无法映射到 Chat Completions 的条目类型，补回时一律跳过。
 var skippedInputItemTypes = map[string]bool{
+	"additional_tools":        true,
 	"function_call":           true,
 	"function_call_output":    true,
 	"custom_tool_call":        true,

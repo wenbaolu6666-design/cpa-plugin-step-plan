@@ -1,5 +1,12 @@
 # 更新日志
 
+## v0.1.26-test.ds-research.1（2026-12-23，本地测试构建）
+
+- **新增科研额度卡片总开关（`research_enabled`，默认关闭）**：插件配置页新增布尔开关 `research_enabled`，只有同时开启该开关并填写 `research_api_key` 时才会创建或启用独立的 `StepThesis` 科研凭据卡片；未填 Key 或关闭开关时均默认关闭，关闭开关会把已有匹配科研卡安全置为禁用（保留备注、优先级与历史文件，不删盘）。
+- **适配 Step Plan 第三方模型 `deepseek-v4.1-flash`（按上游目录动态发现，不伪造未开放模型）**：上游账号一旦在 `/step_plan/v1/models` 开放该模型，插件会自动暴露 `step-plan/deepseek-v4.1-flash`（补齐 1M 上下文 / 384K 输出 / 图片视频多模态 / `none, low, high, max` 推理档位与 `deepseek` 归属）；调用时绕过 StepCode 桌面活动队列直走常规套餐订阅通道，原生直通 `/step_plan/v1/responses` 并自动剥离会触发 HTTP 400 的 `stop`、`response_format`、`reasoning_format` 旧参数；额度查询将含 `deepseek` 的月度上限子池标注为「DeepSeek 月度额度」，避免误标为「加油包」。
+- **合入此前本机验收的 `responses-tools.2` 工具契约修复**：保留官方 Step Plan 接收 Codex 请求时的命名空间工具、Responses Lite 附加工具与点名调用单个普通函数的兼容映射。
+- **升级建议**：此为本地测试构建（`v0.1.26-test.ds-research.1`），待实机验收后再决定发布正式版 `v0.1.26`。
+
 ## v0.1.25（2026-12-19）
 
 - 修复 Codex 使用 Step OAuth 的官方 Step Plan 套餐时，HTTP 200 但提示流在完成前关闭的问题。现在会按 Responses 格式正常返回文本、工具调用、用量与完成事件。

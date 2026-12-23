@@ -34,7 +34,8 @@ func responsesProtocolRequested(format string, payload []byte) bool {
 	return hasInput || hasInstructions
 }
 
-// responsesRequestBody 构造发往上游 /responses 的请求体，仅改写模型名与流式开关。
+// responsesRequestBody 构造发往上游 /responses 的请求体，仅改写模型名与流式开关；
+// 对官方明确拒收旧 Chat 参数的 DeepSeek V4.1 Flash 自动剥离 stop / response_format / reasoning_format。
 func responsesRequestBody(raw []byte, model string, stream bool) ([]byte, error) {
 	var body map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &body); err != nil || body == nil {
@@ -46,10 +47,15 @@ func responsesRequestBody(raw []byte, model string, stream bool) ([]byte, error)
 	} else {
 		body["stream"] = json.RawMessage("false")
 	}
+	if isDeepSeekModel(model) {
+		delete(body, "stop")
+		delete(body, "response_format")
+		delete(body, "reasoning_format")
+	}
 	return json.Marshal(body)
 }
 
-func (p *Plugin) sendResponsesCompletion(ctx context.Context, apiBase, key string, body []byte, stream bool) (*http.Response, error) {
+func (p *Plugin) sendResponsesCompletion(ctx context.Context, apiBase, key string, body []byte, stream, includePlanClientHeader bool) (*http.Response, error) {
 	endpointURL := strings.TrimRight(apiBase, "/") + "/responses"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpointURL, bytes.NewReader(body))
 	if err != nil {
@@ -57,6 +63,10 @@ func (p *Plugin) sendResponsesCompletion(ctx context.Context, apiBase, key strin
 	}
 	req.Header.Set("Authorization", "Bearer "+key)
 	req.Header.Set("Content-Type", "application/json")
+	if includePlanClientHeader {
+		req.Header.Set("X-Step-Client", clientName)
+		req.Header.Set("X-Step-Client-Version", Version)
+	}
 	req.Header.Set("Accept", "application/json")
 	if stream {
 		req.Header.Set("Accept", "text/event-stream")
@@ -68,13 +78,16 @@ func (p *Plugin) sendResponsesCompletion(ctx context.Context, apiBase, key strin
 	return validateCompletionResponse(response, stream)
 }
 
-// openResponsesCompletion 科研专属与自定义端点直接走原生 Responses 通道，工具与推理档位可共存。
-func (p *Plugin) openResponsesCompletion(ctx context.Context, apiBase, key string, body []byte, stream bool) (*http.Response, string, error) {
-	response, err := p.sendResponsesCompletion(ctx, apiBase, key, body, stream)
+// openResponsesCompletion 科研专属/自定义端点或官方支持原生 Responses 的模型直连 /responses。
+func (p *Plugin) openResponsesCompletion(ctx context.Context, apiBase, key string, body []byte, stream, includePlanClientHeader bool, tier string) (*http.Response, string, error) {
+	response, err := p.sendResponsesCompletion(ctx, apiBase, key, body, stream, includePlanClientHeader)
 	if err != nil {
 		return nil, "", err
 	}
-	return response, serviceTierResearch, nil
+	if tier == "" {
+		tier = serviceTierResearch
+	}
+	return response, tier, nil
 }
 
 func (p *Plugin) forwardResponsesStreamWithRetry(
@@ -330,6 +343,11 @@ func responsesToChatRequestBody(raw []byte, model string, stream bool) ([]byte, 
 	for _, key := range []string{"temperature", "top_p", "parallel_tool_calls", "tool_choice", "user", "metadata"} {
 		if raw, ok := body[key]; ok && len(raw) > 0 {
 			out[key] = raw
+		}
+	}
+	if usesExtendedResponsesTools(body) {
+		if err := applyExtendedResponsesToolContract(raw, model, stream, out); err != nil {
+			return nil, err
 		}
 	}
 	return json.Marshal(out)

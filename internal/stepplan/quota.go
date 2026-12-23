@@ -281,11 +281,14 @@ func parseCampaignBucket(snapshot *creditGrantsSnapshot) (pluginapi.QuotaBucket,
 }
 
 func bucketWindowLabel(bucketType string) string {
-	switch bucketType {
-	case "subscription":
+	lower := strings.ToLower(strings.TrimSpace(bucketType))
+	switch {
+	case lower == "subscription":
 		return "月度订阅额度"
-	case "campaign":
+	case lower == "campaign":
 		return "活动额度（7天）"
+	case strings.Contains(lower, "deepseek"):
+		return "DeepSeek 月度额度"
 	default:
 		return "加油包"
 	}

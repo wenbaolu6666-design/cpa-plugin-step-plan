@@ -24,8 +24,9 @@ const (
 
 var modelSuffixPattern = regexp.MustCompile("^[A-Za-z0-9._-]{0,64}$")
 
-// researchConfig 保存插件配置面板（plugins.configs.step-plan-oauth）中的科研专属渠道配置。
+// researchConfig 保存插件配置面板（plugins.configs.step-oauth）中的科研专属渠道配置。
 type researchConfig struct {
+	Enabled     bool
 	APIKey      string
 	APIBase     string
 	QuotaURL    string
@@ -34,6 +35,10 @@ type researchConfig struct {
 }
 
 func (rc researchConfig) enabled() bool {
+	return rc.Enabled && rc.APIKey != "" && rc.APIBase != ""
+}
+
+func (rc researchConfig) hasKey() bool {
 	return rc.APIKey != "" && rc.APIBase != ""
 }
 
@@ -54,14 +59,25 @@ func (rc researchConfig) fileName() string {
 }
 
 func (rc researchConfig) signature() string {
-	if !rc.enabled() {
+	if !rc.hasKey() {
 		return ""
 	}
 	expStr := ""
 	if !rc.ExpiresAt.IsZero() {
 		expStr = rc.ExpiresAt.UTC().Format(time.RFC3339)
 	}
-	return strings.Join([]string{rc.APIKey, rc.APIBase, rc.QuotaURL, rc.ModelSuffix, expStr}, "|")
+	return strings.Join([]string{strconv.FormatBool(rc.Enabled), rc.APIKey, rc.APIBase, rc.QuotaURL, rc.ModelSuffix, expStr}, "|")
+}
+
+func parseConfigBool(raw string) (bool, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "true", "yes", "on", "1":
+		return true, true
+	case "false", "no", "off", "0":
+		return false, true
+	default:
+		return false, false
+	}
 }
 
 // parseResearchConfig 解析宿主在 plugin.register / plugin.reconfigure 时传入的顶层 YAML 或 JSON 配置。
@@ -80,14 +96,21 @@ func parseResearchConfig(raw []byte) researchConfig {
 	if trimmed := strings.TrimSpace(string(raw)); strings.HasPrefix(trimmed, "{") && json.Unmarshal(raw, &jsonMap) == nil {
 		kv = make(map[string]string, len(jsonMap))
 		for k, v := range jsonMap {
-			if s, ok := v.(string); ok {
-				kv[strings.ToLower(strings.TrimSpace(k))] = strings.TrimSpace(s)
+			key := strings.ToLower(strings.TrimSpace(k))
+			switch val := v.(type) {
+			case string:
+				kv[key] = strings.TrimSpace(val)
+			case bool:
+				kv[key] = strconv.FormatBool(val)
 			}
 		}
 	} else {
 		kv = parseTopLevelYAMLStrings(string(raw))
 	}
 
+	if b, ok := parseConfigBool(kv["research_enabled"]); ok {
+		cfg.Enabled = b
+	}
 	if key := strings.TrimSpace(kv["research_api_key"]); key != "" && !strings.ContainsAny(key, "\r\n\t ") {
 		cfg.APIKey = key
 	}
@@ -238,13 +261,13 @@ func (p *Plugin) updatePluginConfig(raw []byte) {
 	p.cfgMu.Unlock()
 }
 
-// syncResearchCredentialAsync 在插件完成注册或重配置后异步落盘独立科研物理凭据卡片，避免阻塞或重入宿主注册锁。
+// syncResearchCredentialAsync 在插件完成注册或重配置后异步同步独立科研物理凭据卡片，避免阻塞或重入宿主注册锁。
 func (p *Plugin) syncResearchCredentialAsync() {
 	if p.hostCall == nil {
 		return
 	}
 	rcfg := p.getResearchConfig()
-	if !rcfg.enabled() {
+	if !rcfg.hasKey() {
 		return
 	}
 	go func() {
@@ -261,8 +284,10 @@ func (p *Plugin) syncResearchCredentialAsync() {
 	}()
 }
 
-// ensureResearchCredentialSynced 幂等确保插件配置中的 research_api_key 已落盘为独立的 StepThesis 物理凭据卡片，
-// 完整保留用户在该凭据上自定义的备注（note）、优先级（priority）、禁用状态与排除模型。
+// ensureResearchCredentialSynced 幂等同步独立 StepThesis 物理凭据卡片：
+// - 未填写 research_api_key 时不做任何创建或改写（默认关闭）；
+// - 开启 research_enabled 且填写 research_api_key 时创建或更新独立卡片并保留用户自定义的备注、优先级与排除模型；
+// - 关闭 research_enabled 且仍保留 research_api_key 时，若磁盘上已有对应卡片则将其置为 disabled=true（不删除文件）。
 func (p *Plugin) ensureResearchCredentialSynced() error {
 	if p.hostCall == nil {
 		return nil
@@ -317,6 +342,32 @@ func (p *Plugin) ensureResearchCredentialSynced() error {
 		break
 	}
 
+	// 开关关闭时：不新建科研卡片；若已存在则仅置 disabled=true 保留全部元数据。
+	if !rcfg.Enabled {
+		if existing == nil {
+			p.syncedResearchSig = sig
+			return nil
+		}
+		if curDisabled, ok := existing["disabled"].(bool); ok && curDisabled {
+			p.syncedResearchSig = sig
+			return nil
+		}
+		existing["disabled"] = true
+		rawDoc, err := json.MarshalIndent(existing, "", "  ")
+		if err != nil {
+			return err
+		}
+		rawDoc = append(rawDoc, '\n')
+		if err := p.callWithResult(pluginabi.MethodHostAuthSave, map[string]any{
+			"name": fileName,
+			"json": json.RawMessage(rawDoc),
+		}, nil); err != nil {
+			return err
+		}
+		p.syncedResearchSig = sig
+		return nil
+	}
+
 	desiredDefaultQuota := ""
 	if origin, ok := extractURLOrigin(rcfg.APIBase); ok {
 		desiredDefaultQuota = origin + defaultDeskCostPath
@@ -338,9 +389,7 @@ func (p *Plugin) ensureResearchCredentialSynced() error {
 	doc["account_id"] = accountID
 	doc["api_key"] = rcfg.APIKey
 	doc["api_base"] = rcfg.APIBase
-	if _, hasDisabled := doc["disabled"]; !hasDisabled {
-		doc["disabled"] = false
-	}
+	doc["disabled"] = false
 	if _, hasPriority := doc["priority"]; !hasPriority {
 		doc["priority"] = 0
 	}
@@ -381,6 +430,9 @@ func (p *Plugin) ensureResearchCredentialSynced() error {
 }
 
 func researchMapMatchesConfig(existing map[string]any, rcfg researchConfig, defaultQuotaURL string) bool {
+	if curDisabled, ok := existing["disabled"].(bool); ok && curDisabled != !rcfg.Enabled {
+		return false
+	}
 	gotKey, _ := existing["api_key"].(string)
 	gotBase, _ := existing["api_base"].(string)
 	if strings.TrimSpace(gotKey) != rcfg.APIKey || !strings.EqualFold(strings.TrimRight(strings.TrimSpace(gotBase), "/"), strings.TrimRight(rcfg.APIBase, "/")) {

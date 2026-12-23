@@ -53,15 +53,16 @@ func (p *Plugin) execute(raw []byte, stream bool) (any, error) {
 		return nil, fmt.Errorf("CPA did not provide a stream identifier")
 	}
 	clientUsesResponses := responsesProtocolRequested(in.Format, in.Payload)
-	// 科研专属与自定义端点原生支持 /responses，工具与推理档位可共存；官方套餐通道仍走 chat，需要降级翻译。
-	useResponses := clientUsesResponses && !isOfficialPlan
+	// 科研专属/自定义端点及官方 Step Plan 第三方 DeepSeek V4.1 Flash 原生支持 /responses；
+	// 阶跃自研官方套餐模型继续沿用 chat 降级翻译路径以保持既有工具与流式兼容。
+	useResponses := clientUsesResponses && (!isOfficialPlan || isDeepSeekModel(model))
 	var rawBody []byte
 	var err error
 	if clientUsesResponses {
-		if isOfficialPlan {
-			rawBody, err = responsesToChatRequestBody(in.Payload, model, stream)
-		} else {
+		if useResponses {
 			rawBody, err = responsesRequestBody(in.Payload, model, stream)
+		} else {
+			rawBody, err = responsesToChatRequestBody(in.Payload, model, stream)
 		}
 	} else {
 		rawBody, err = requestBody(in.Payload, model, stream)
@@ -77,9 +78,13 @@ func (p *Plugin) execute(raw []byte, stream bool) (any, error) {
 	ctx, cancel := context.WithTimeout(p.ctx, 25*time.Minute)
 	send := func(sendCtx context.Context, payload []byte) (*http.Response, string, error) {
 		if useResponses {
-			return p.openResponsesCompletion(sendCtx, targetBase, targetKey, payload, stream)
+			tier := serviceTierResearch
+			if isOfficialPlan {
+				tier = serviceTierSubscription
+			}
+			return p.openResponsesCompletion(sendCtx, targetBase, targetKey, payload, stream, isOfficialPlan, tier)
 		}
-		return p.openCompletion(sendCtx, targetBase, targetKey, payload, stream, isOfficialPlan, sessionID)
+		return p.openCompletion(sendCtx, targetBase, targetKey, payload, stream, isOfficialPlan, model, sessionID)
 	}
 	requestPayload := rawBody
 	response, resolvedTier, err := send(ctx, requestPayload)
@@ -165,7 +170,7 @@ func requestBody(raw []byte, model string, stream bool) ([]byte, error) {
 	return json.Marshal(body)
 }
 
-func (p *Plugin) openCompletion(ctx context.Context, apiBase, key string, body []byte, stream, isOfficialPlan bool, sessionID string) (*http.Response, string, error) {
+func (p *Plugin) openCompletion(ctx context.Context, apiBase, key string, body []byte, stream, isOfficialPlan bool, model, sessionID string) (*http.Response, string, error) {
 	endpointURL := strings.TrimRight(apiBase, "/") + "/chat/completions"
 
 	// 科研专属或自定义端点：直接发送纯净标准 OpenAI 请求头，并标记为 research 归因层。
@@ -177,8 +182,8 @@ func (p *Plugin) openCompletion(ctx context.Context, apiBase, key string, body [
 		return resp, serviceTierResearch, nil
 	}
 
-	// 官方 Step Plan 通道：只要活动赠送额度尚未耗尽且尚未过期，一律走 StepCode 桌面活动与排队通道。
-	if p.shouldUseDesktopCampaignMode(ctx, key) {
+	// 官方 Step Plan 第三方模型（如 DeepSeek V4.1 Flash）不走 StepCode 桌面活动与排队通道，直走常规订阅通道。
+	if !isDeepSeekModel(model) && p.shouldUseDesktopCampaignMode(ctx, key) {
 		resp, err := p.sendDesktopCampaignCompletion(ctx, apiBase, endpointURL, key, body, stream, sessionID)
 		if err == nil {
 			return resp, serviceTierCampaign, nil

@@ -30,7 +30,7 @@ const (
 	defaultStepDesktopVersion = "1.0.2"
 )
 
-var Version = "0.1.25"
+var Version = "0.1.26-test.ds-research.1"
 
 var modelIDPattern = regexp.MustCompile("^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
@@ -93,10 +93,16 @@ func NewPlugin(hostCall func(string, []byte) ([]byte, error)) *Plugin {
 func pluginConfigFields() []pluginapi.ConfigField {
 	return []pluginapi.ConfigField{
 		{
+			Name:        "research_enabled",
+			Type:        pluginapi.ConfigFieldTypeBoolean,
+			Default:     false,
+			Description: "是否显示并启用 StepThesis 科研额度卡片（默认关闭；需同时填写 research_api_key 才会显示科研卡片）",
+		},
+		{
 			Name:        "research_api_key",
 			Type:        pluginapi.ConfigFieldTypeString,
 			Default:     "",
-			Description: "StepThesis 科研专属 API Key（填写后自动生成独立 StepThesis 科研凭据卡片，启用 step-plan/step-5-research 模型与独立额度统计）",
+			Description: "StepThesis 科研专属 API Key（开启 research_enabled 且填写此项后，自动生成或启用独立 StepThesis 科研凭据卡片，启用 step-plan/step-5-research 模型与独立额度统计）",
 		},
 	}
 }

@@ -579,26 +579,40 @@ func TestStandaloneResearchCardProvisionedViaPluginConfig(t *testing.T) {
 	p.apiBase = subServer.URL + "/step_plan/v1"
 	p.stepCodeLoginPath = filepath.Join(t.TempDir(), "missing.json")
 
-	yamlCfg := fmt.Sprintf("enabled: true\nresearch_api_key: res-key\nresearch_api_base: %s/v1\nstore:\n  name: ignored\n", resServer.URL)
-	regOut, err := p.HandleMethod(pluginabi.MethodPluginReconfigure, marshal(t, map[string]any{"config_yaml": []byte(yamlCfg)}))
+	// 1. 验证默认关闭：只填 research_api_key 但不开启 research_enabled 时，不会创建科研凭据卡片。
+	yamlCfgKeyOnly := fmt.Sprintf("enabled: true\nresearch_api_key: res-key\nresearch_api_base: %s/v1\nstore:\n  name: ignored\n", resServer.URL)
+	regOut, err := p.HandleMethod(pluginabi.MethodPluginReconfigure, marshal(t, map[string]any{"config_yaml": []byte(yamlCfgKeyOnly)}))
 	if err != nil {
 		t.Fatalf("reconfigure failed: %v", err)
 	}
 	regMeta := regOut.(map[string]any)["metadata"].(pluginapi.Metadata)
-	if len(regMeta.ConfigFields) != 1 || regMeta.ConfigFields[0].Name != "research_api_key" {
-		t.Fatalf("expected single visual ConfigField research_api_key, got %+v", regMeta.ConfigFields)
+	if len(regMeta.ConfigFields) != 2 || regMeta.ConfigFields[0].Name != "research_enabled" || regMeta.ConfigFields[0].Type != pluginapi.ConfigFieldTypeBoolean || regMeta.ConfigFields[0].Default != false || regMeta.ConfigFields[1].Name != "research_api_key" {
+		t.Fatalf("expected [research_enabled(bool,false), research_api_key(string)], got %+v", regMeta.ConfigFields)
 	}
-	defaultOnly := parseResearchConfig([]byte("research_api_key: ak-demo\n"))
-	if !defaultOnly.enabled() || defaultOnly.APIBase != defaultResearchAPIBase || defaultOnly.ModelSuffix != "-research" {
-		t.Fatalf("expected built-in defaults when only research_api_key is set, got %+v", defaultOnly)
+	if parseResearchConfig([]byte("research_api_key: ak-demo\n")).enabled() {
+		t.Fatal("research_api_key without research_enabled must stay disabled by default")
+	}
+	if parseResearchConfig([]byte("research_enabled: true\n")).enabled() {
+		t.Fatal("research_enabled without research_api_key must stay disabled")
+	}
+	defaultOn := parseResearchConfig([]byte(`{"research_enabled":true,"research_api_key":"ak-demo"}`))
+	if !defaultOn.enabled() || defaultOn.APIBase != defaultResearchAPIBase || defaultOn.ModelSuffix != "-research" {
+		t.Fatalf("expected built-in defaults when research_enabled=true and key is set, got %+v", defaultOn)
+	}
+	if err := p.ensureResearchCredentialSynced(); err != nil || saveCalls.Load() != 0 {
+		t.Fatalf("must not create research card when research_enabled is false: calls=%d err=%v", saveCalls.Load(), err)
 	}
 
-	// 1. 验证幂等落盘独立物理科研凭据卡片，且配置未变时重复调用不会二次写盘。
+	// 2. 开启 research_enabled 且填写 research_api_key，验证幂等落盘独立物理科研凭据卡片，且配置未变时不会二次写盘。
+	yamlCfg := fmt.Sprintf("enabled: true\nresearch_enabled: true\nresearch_api_key: res-key\nresearch_api_base: %s/v1\nstore:\n  name: ignored\n", resServer.URL)
+	if _, err := p.HandleMethod(pluginabi.MethodPluginReconfigure, marshal(t, map[string]any{"config_yaml": []byte(yamlCfg)})); err != nil {
+		t.Fatalf("reconfigure failed: %v", err)
+	}
 	if err := p.ensureResearchCredentialSynced(); err != nil {
 		t.Fatalf("ensureResearchCredentialSynced failed: %v", err)
 	}
 	if saveCalls.Load() != 1 || !strings.HasPrefix(savedName, ProviderID+"-") || !strings.HasSuffix(savedName, ".json") {
-		t.Fatalf("expected 1 save call with step-plan-oauth-*.json, got calls=%d name=%q", saveCalls.Load(), savedName)
+		t.Fatalf("expected 1 save call with step-*.json, got calls=%d name=%q", saveCalls.Load(), savedName)
 	}
 	// 模拟用户在客户端修改了备注与优先级，配置未变时不应触发写盘，修改到期时间后应无损保留用户备注与优先级。
 	var edited map[string]any
@@ -616,8 +630,29 @@ func TestStandaloneResearchCardProvisionedViaPluginConfig(t *testing.T) {
 	}
 	var afterSave map[string]any
 	_ = json.Unmarshal(savedJSON, &afterSave)
-	if afterSave["note"] != "step科研" || int(afterSave["priority"].(float64)) != 3 {
-		t.Fatalf("expected user note and priority preserved across reconfigure, got %+v", afterSave)
+	if afterSave["note"] != "step科研" || int(afterSave["priority"].(float64)) != 3 || afterSave["disabled"] != false {
+		t.Fatalf("expected user note/priority preserved and enabled across reconfigure, got %+v", afterSave)
+	}
+	// 关闭 research_enabled 但保留 research_api_key：将已有卡片安全置为 disabled=true，保留备注与优先级，不删除文件。
+	yamlCfgDisabled := yamlCfgKeyOnly + "research_enabled: false\n"
+	_, _ = p.HandleMethod(pluginabi.MethodPluginReconfigure, marshal(t, map[string]any{"config_yaml": []byte(yamlCfgDisabled)}))
+	if err := p.ensureResearchCredentialSynced(); err != nil || saveCalls.Load() != 3 {
+		t.Fatalf("expected disabling switch to mark existing research card disabled, calls=%d err=%v", saveCalls.Load(), err)
+	}
+	var afterDisable map[string]any
+	_ = json.Unmarshal(savedJSON, &afterDisable)
+	if afterDisable["disabled"] != true || afterDisable["note"] != "step科研" || int(afterDisable["priority"].(float64)) != 3 {
+		t.Fatalf("expected disabled=true with note/priority intact, got %+v", afterDisable)
+	}
+	// 重新开启开关应恢复 disabled=false。
+	_, _ = p.HandleMethod(pluginabi.MethodPluginReconfigure, marshal(t, map[string]any{"config_yaml": []byte(yamlCfgWithExp)}))
+	if err := p.ensureResearchCredentialSynced(); err != nil || saveCalls.Load() != 4 {
+		t.Fatalf("expected re-enabling switch to re-activate research card, calls=%d err=%v", saveCalls.Load(), err)
+	}
+	var afterReenable map[string]any
+	_ = json.Unmarshal(savedJSON, &afterReenable)
+	if afterReenable["disabled"] != false || afterReenable["note"] != "step科研" {
+		t.Fatalf("expected disabled=false after re-enabling, got %+v", afterReenable)
 	}
 
 	// 2. 验证官方主卡与独立科研卡完全物理隔离：官方主卡仅暴露 step-plan/step-5 与 2 条官方配额桶。

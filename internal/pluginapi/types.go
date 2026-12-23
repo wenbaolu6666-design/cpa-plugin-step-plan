@@ -44,6 +44,8 @@ type ConfigFieldType string
 const (
 	// ConfigFieldTypeString 表示字符串类型的插件配置项。
 	ConfigFieldTypeString ConfigFieldType = "string"
+	// ConfigFieldTypeBoolean 表示布尔开关类型的插件配置项。
+	ConfigFieldTypeBoolean ConfigFieldType = "boolean"
 )
 
 // ExecutorModelScope declares which model-registration paths a plugin executor supports.
