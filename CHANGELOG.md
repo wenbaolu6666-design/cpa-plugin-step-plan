@@ -1,5 +1,13 @@
 # 更新日志
 
+## v0.1.26-test.ds-research.3（2026-12-23，本地测试构建）
+
+- **修复跨模型切回 Step Plan 后的 `HTTP 400 (tool_calls.function.name is required)` 锁死问题**：在请求保护层新增 `sanitizeEmptyToolCalls`，当会话历史中存在因上游异常断流或协议错译遗留的空工具名 `tool_call`（如 Codex 会话 `01a2941e` 中 `name: ""` 的历史调用与 `unsupported call: ` 输出）时，自动剔除损坏调用及其配对的 `tool` 结果消息，同时完整保留合法工具调用与可见正文内容，避免切回 `step-plan/step-5` 后整个会话无法继续对话。
+
+## v0.1.26-test.ds-research.2（2026-12-23，本地测试构建）
+
+- **新增 DeepSeek 月度额度实时展示**：复用现有开放平台会话并发调用 `Dashboard/QueryStepPlanRateLimit`，在 Step Plan 凭据卡片中直接显示 `DeepSeek 月度额度` 进度条、已用/剩余/上限积分、重置时间（UTC+8）与峰谷倍率提示（`高峰 2x / 低谷 1x`），与官方控制台页面保持完全一致。
+
 ## v0.1.26-test.ds-research.1（2026-12-23，本地测试构建）
 
 - **新增科研额度卡片总开关（`research_enabled`，默认关闭）**：插件配置页新增布尔开关 `research_enabled`，只有同时开启该开关并填写 `research_api_key` 时才会创建或启用独立的 `StepThesis` 科研凭据卡片；未填 Key 或关闭开关时均默认关闭，关闭开关会把已有匹配科研卡安全置为禁用（保留备注、优先级与历史文件，不删盘）。

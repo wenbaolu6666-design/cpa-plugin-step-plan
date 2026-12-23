@@ -323,12 +323,13 @@ func (p *Plugin) quotaForAuth(raw []byte) (pluginapi.QuotaFetchResponse, error) 
 	}
 
 	var (
-		snapshot usageSnapshot
-		grants   creditGrantsSnapshot
-		balance  *accountBalanceSnapshot
-		errUsage error
-		errGrant error
-		wg       sync.WaitGroup
+		snapshot   usageSnapshot
+		grants     creditGrantsSnapshot
+		balance    *accountBalanceSnapshot
+		rateLimits *stepPlanRateLimitSnapshot
+		errUsage   error
+		errGrant   error
+		wg         sync.WaitGroup
 	)
 	wg.Add(2)
 	go func() {
@@ -340,22 +341,37 @@ func (p *Plugin) quotaForAuth(raw []byte) (pluginapi.QuotaFetchResponse, error) 
 		errGrant = p.readDashboardJSON(creditGrantsPath, key, &grants)
 	}()
 	if hasInitialSess {
-		wg.Add(1)
+		wg.Add(2)
 		go func() {
 			defer wg.Done()
 			balance, _ = p.fetchAccountBalance(cacheKey, req.Host.AuthDir, req.AuthID, initialSess)
+		}()
+		go func() {
+			defer wg.Done()
+			rateLimits, _ = p.fetchStepPlanRateLimits(cacheKey, req.Host.AuthDir, req.AuthID, initialSess)
 		}()
 	}
 	wg.Wait()
 
 	if !hasInitialSess && errUsage == nil && snapshot.Account.ID != "" {
 		if localSess, ok := p.discoverLocalDashboardSession(snapshot.Account.ID, req.Host.AuthDir); ok {
-			balance, _ = p.fetchAccountBalance(cacheKey, req.Host.AuthDir, req.AuthID, localSess)
+			var dashWG sync.WaitGroup
+			dashWG.Add(2)
+			go func() {
+				defer dashWG.Done()
+				balance, _ = p.fetchAccountBalance(cacheKey, req.Host.AuthDir, req.AuthID, localSess)
+			}()
+			go func() {
+				defer dashWG.Done()
+				rateLimits, _ = p.fetchStepPlanRateLimits(cacheKey, req.Host.AuthDir, req.AuthID, localSess)
+			}()
+			dashWG.Wait()
 		}
 	}
 
 	var group pluginapi.QuotaGroup
 	hasCampaign := false
+	hasDeepSeekBucket := false
 	if errGrant == nil {
 		p.recordCampaignGrantSnapshot(key, &grants)
 		if row, ok := parseCampaignBucket(&grants); ok {
@@ -406,8 +422,12 @@ func (p *Plugin) quotaForAuth(raw []byte) (pluginapi.QuotaFetchResponse, error) 
 				continue
 			}
 			used := max(total-remaining, 0)
+			label := bucketWindowLabel(bucket.Type)
+			if strings.Contains(strings.ToLower(bucket.Type), "deepseek") {
+				hasDeepSeekBucket = true
+			}
 			row := pluginapi.QuotaBucket{
-				Window:            bucketWindowLabel(bucket.Type),
+				Window:            label,
 				RemainingFraction: clampQuotaFraction(float64(remaining), float64(total), used > 0),
 				Description:       fmt.Sprintf("已用 %s · 剩余 %s / %s 积分", formatCredits(used), formatRemainingCredits(remaining, total), formatCredits(total)),
 			}
@@ -421,6 +441,13 @@ func (p *Plugin) quotaForAuth(raw []byte) (pluginapi.QuotaFetchResponse, error) 
 			}
 			group.Buckets = append(group.Buckets, row)
 		}
+		if !hasDeepSeekBucket && rateLimits != nil {
+			group.Buckets = append(group.Buckets, parseModelPoolRateLimitBuckets(rateLimits)...)
+			hasDeepSeekBucket = true
+		}
+	}
+	if !hasDeepSeekBucket && rateLimits != nil {
+		group.Buckets = append(group.Buckets, parseModelPoolRateLimitBuckets(rateLimits)...)
 	}
 	if len(group.Buckets) == 0 {
 		return out, fmt.Errorf("Step Plan did not report a credit bucket")
@@ -450,6 +477,67 @@ func (p *Plugin) quotaForAuth(raw []byte) (pluginapi.QuotaFetchResponse, error) 
 		}
 	}
 	return out, nil
+}
+
+// parseModelPoolRateLimitBuckets 将 QueryStepPlanRateLimit 返回的模型子池限额（如 DeepSeek 10% 月度上限）转换为标准配额条。
+func parseModelPoolRateLimitBuckets(snapshot *stepPlanRateLimitSnapshot) []pluginapi.QuotaBucket {
+	if snapshot == nil || snapshot.Status != campaignStatusOK || len(snapshot.ModelPoolRateLimits) == 0 {
+		return nil
+	}
+	buckets := make([]pluginapi.QuotaBucket, 0, len(snapshot.ModelPoolRateLimits))
+	for _, pool := range snapshot.ModelPoolRateLimits {
+		poolKey := strings.ToLower(strings.TrimSpace(pool.PoolKey))
+		if poolKey == "" {
+			continue
+		}
+		limit, errLimit := strconv.ParseInt(strings.TrimSpace(pool.Limit.String()), 10, 64)
+		used, errUsed := strconv.ParseInt(strings.TrimSpace(pool.Used.String()), 10, 64)
+		remaining, errRem := strconv.ParseInt(strings.TrimSpace(pool.Remaining.String()), 10, 64)
+		if errLimit != nil || limit <= 0 {
+			continue
+		}
+		if errUsed != nil || used < 0 {
+			if errRem == nil && remaining >= 0 {
+				used = max(limit-remaining, 0)
+			} else {
+				used = 0
+			}
+		}
+		if errRem != nil || remaining < 0 {
+			remaining = max(limit-used, 0)
+		}
+		frac := clampQuotaFraction(float64(remaining), float64(limit), used > 0)
+		if pool.LeftRate != nil && remaining == 0 && limit == 0 {
+			frac = max(0, min(1, *pool.LeftRate))
+		}
+		displayName := poolKey
+		ruleSuffix := ""
+		if poolKey == "deepseek" {
+			displayName = "DeepSeek"
+			ruleSuffix = "（高峰 2x / 低谷 1x）"
+		}
+		windowWord := "月度额度"
+		switch strings.ToLower(strings.TrimSpace(pool.Window)) {
+		case "week", "weekly":
+			windowWord = "周额度"
+		case "day", "daily":
+			windowWord = "每日额度"
+		}
+		desc := fmt.Sprintf("已用 %s · 剩余 %s / %s 积分", formatCredits(used), formatRemainingCredits(remaining, limit), formatCredits(limit))
+		resetRFC := ""
+		if resetSec, err := strconv.ParseInt(strings.TrimSpace(pool.ResetTime.String()), 10, 64); err == nil && resetSec > 0 {
+			resetRFC = time.Unix(resetSec, 0).UTC().Format(time.RFC3339)
+			desc += " · 重置 " + time.Unix(resetSec, 0).In(cstZone).Format("2006-01-02 15:04")
+		}
+		desc += ruleSuffix
+		buckets = append(buckets, pluginapi.QuotaBucket{
+			Window:            displayName + " " + windowWord,
+			RemainingFraction: frac,
+			ResetTime:         resetRFC,
+			Description:       desc,
+		})
+	}
+	return buckets
 }
 
 // quotaForCustomDesk 查询并解析独立科研凭据的预算池额度。

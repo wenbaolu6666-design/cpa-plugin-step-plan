@@ -15,12 +15,13 @@ import (
 )
 
 const (
-	passportRefreshPath  = "/passport/proto.api.passport.v1.PassportService/RefreshToken"
-	accountBalancePath   = "/api/step.openapi.devcenter.Dashboard/QueryAccountBalance"
-	defaultOasisAppID    = "10300"
-	defaultOasisPlatform = "web"
-	passportModeSignIn   = 2
-	tokenRefreshMargin   = 60
+	passportRefreshPath   = "/passport/proto.api.passport.v1.PassportService/RefreshToken"
+	accountBalancePath    = "/api/step.openapi.devcenter.Dashboard/QueryAccountBalance"
+	stepPlanRateLimitPath = "/api/step.openapi.devcenter.Dashboard/QueryStepPlanRateLimit"
+	defaultOasisAppID     = "10300"
+	defaultOasisPlatform  = "web"
+	passportModeSignIn    = 2
+	tokenRefreshMargin    = 60
 )
 
 type dashboardSession struct {
@@ -292,12 +293,28 @@ func (p *Plugin) refreshDashboardSession(sess dashboardSession) (dashboardSessio
 	return sess, nil
 }
 
-func (p *Plugin) requestAccountBalanceOnce(sess dashboardSession) (*accountBalanceSnapshot, int, error) {
+type modelPoolRateLimit struct {
+	PoolKey   string      `json:"pool_key"`
+	Models    []string    `json:"models"`
+	Limit     json.Number `json:"limit"`
+	Used      json.Number `json:"used"`
+	Remaining json.Number `json:"remaining"`
+	ResetTime json.Number `json:"reset_time"`
+	Window    string      `json:"window"`
+	LeftRate  *float64    `json:"left_rate"`
+}
+
+type stepPlanRateLimitSnapshot struct {
+	Status              int                  `json:"status"`
+	ModelPoolRateLimits []modelPoolRateLimit `json:"model_pool_rate_limits"`
+}
+
+func (p *Plugin) requestDashboardOnce(sess dashboardSession, path string, out any) (int, error) {
 	ctx, cancel := context.WithTimeout(p.ctx, 8*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.authBase+accountBalancePath, strings.NewReader("{}"))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.authBase+path, strings.NewReader("{}"))
 	if err != nil {
-		return nil, 0, err
+		return 0, err
 	}
 	combined := sess.AccessToken + "..." + sess.RefreshToken
 	req.Header.Set("Content-Type", "application/json")
@@ -310,24 +327,23 @@ func (p *Plugin) requestAccountBalanceOnce(sess dashboardSession) (*accountBalan
 	req.Header.Set("Oasis-Webid", sess.DeviceID)
 	resp, err := p.client.Do(req)
 	if err != nil {
-		return nil, 0, err
+		return 0, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, resp.StatusCode, fmt.Errorf("account balance HTTP %d", resp.StatusCode)
+		return resp.StatusCode, fmt.Errorf("dashboard %s HTTP %d", path, resp.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxLoginResponse+1))
 	if err != nil || len(body) > maxLoginResponse {
-		return nil, resp.StatusCode, fmt.Errorf("invalid account balance body")
+		return resp.StatusCode, fmt.Errorf("invalid dashboard %s body", path)
 	}
-	var out accountBalanceSnapshot
-	if json.Unmarshal(body, &out) != nil {
-		return nil, resp.StatusCode, fmt.Errorf("unmarshal account balance failed")
+	if json.Unmarshal(body, out) != nil {
+		return resp.StatusCode, fmt.Errorf("unmarshal dashboard %s failed", path)
 	}
-	return &out, resp.StatusCode, nil
+	return resp.StatusCode, nil
 }
 
-func (p *Plugin) fetchAccountBalance(cacheKey, hostAuthDir, authID string, sess dashboardSession) (*accountBalanceSnapshot, error) {
+func (p *Plugin) ensureFreshDashboardSession(cacheKey, hostAuthDir, authID string, sess dashboardSession) dashboardSession {
 	nowSec := time.Now().Unix()
 	if _, exp := parseJWTClaims(sess.AccessToken); exp > 0 && exp-tokenRefreshMargin <= nowSec {
 		if renewed, err := p.refreshDashboardSession(sess); err == nil {
@@ -336,23 +352,44 @@ func (p *Plugin) fetchAccountBalance(cacheKey, hostAuthDir, authID string, sess 
 			persistSessionToAuthFile(hostAuthDir, authID, sess)
 		}
 	}
-	bal, status, err := p.requestAccountBalanceOnce(sess)
+	return sess
+}
+
+func (p *Plugin) fetchDashboardJSON(cacheKey, hostAuthDir, authID string, sess dashboardSession, path string, out any) error {
+	sess = p.ensureFreshDashboardSession(cacheKey, hostAuthDir, authID, sess)
+	status, err := p.requestDashboardOnce(sess, path, out)
 	if err == nil {
 		p.setCachedSession(cacheKey, sess)
-		return bal, nil
+		return nil
 	}
 	if status == http.StatusUnauthorized {
 		renewed, errRef := p.refreshDashboardSession(sess)
 		if errRef != nil {
-			return nil, errRef
+			return errRef
 		}
 		sess = renewed
 		p.setCachedSession(cacheKey, sess)
 		persistSessionToAuthFile(hostAuthDir, authID, sess)
-		balRetry, _, errRetry := p.requestAccountBalanceOnce(sess)
-		return balRetry, errRetry
+		_, errRetry := p.requestDashboardOnce(sess, path, out)
+		return errRetry
 	}
-	return nil, err
+	return err
+}
+
+func (p *Plugin) fetchAccountBalance(cacheKey, hostAuthDir, authID string, sess dashboardSession) (*accountBalanceSnapshot, error) {
+	var out accountBalanceSnapshot
+	if err := p.fetchDashboardJSON(cacheKey, hostAuthDir, authID, sess, accountBalancePath, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (p *Plugin) fetchStepPlanRateLimits(cacheKey, hostAuthDir, authID string, sess dashboardSession) (*stepPlanRateLimitSnapshot, error) {
+	var out stepPlanRateLimitSnapshot
+	if err := p.fetchDashboardJSON(cacheKey, hostAuthDir, authID, sess, stepPlanRateLimitPath, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
 }
 
 func parseCentsToYuan(num json.Number) (float64, bool) {

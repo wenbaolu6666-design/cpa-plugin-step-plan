@@ -255,3 +255,71 @@ func TestRequiresNoReasoningEffortWithTools(t *testing.T) {
 		t.Fatal("nil error must not trigger the fallback")
 	}
 }
+
+func TestSanitizeEmptyToolCallsDropsBrokenCallAndPairedOutput(t *testing.T) {
+	payload, err := json.Marshal(map[string]any{
+		"model": "step-5",
+		"messages": []any{
+			map[string]any{"role": "user", "content": "继续"},
+			map[string]any{
+				"role":    "assistant",
+				"content": "",
+				"tool_calls": []any{
+					map[string]any{
+						"id":       "call_broken",
+						"type":     "function",
+						"function": map[string]any{"name": "", "arguments": "{}"},
+					},
+				},
+			},
+			map[string]any{"role": "tool", "tool_call_id": "call_broken", "content": "unsupported call: "},
+			map[string]any{
+				"role":    "assistant",
+				"content": "保留正文",
+				"tool_calls": []any{
+					map[string]any{
+						"id":       "call_blank",
+						"type":     "function",
+						"function": map[string]any{"name": "   ", "arguments": "{}"},
+					},
+					map[string]any{
+						"id":       "call_ok",
+						"type":     "function",
+						"function": map[string]any{"name": "exec_command", "arguments": `{"cmd":"echo hi"}`},
+					},
+				},
+			},
+			map[string]any{"role": "tool", "tool_call_id": "call_blank", "content": "unsupported call: "},
+			map[string]any{"role": "tool", "tool_call_id": "call_ok", "content": "hi"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+	guarded := applyRequestGuards(payload, nil, "openai-response")
+	var decoded struct {
+		Messages []struct {
+			Role       string `json:"role"`
+			Content    string `json:"content"`
+			ToolCallID string `json:"tool_call_id"`
+			ToolCalls  []struct {
+				ID       string `json:"id"`
+				Function struct {
+					Name string `json:"name"`
+				} `json:"function"`
+			} `json:"tool_calls"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(guarded, &decoded); err != nil {
+		t.Fatalf("unmarshal guarded: %v", err)
+	}
+	if len(decoded.Messages) != 3 {
+		t.Fatalf("expected 3 messages after cleanup, got %d: %s", len(decoded.Messages), string(guarded))
+	}
+	if decoded.Messages[1].Content != "保留正文" || len(decoded.Messages[1].ToolCalls) != 1 || decoded.Messages[1].ToolCalls[0].ID != "call_ok" {
+		t.Fatalf("expected valid call and assistant text to be preserved, got %+v", decoded.Messages[1])
+	}
+	if decoded.Messages[2].Role != "tool" || decoded.Messages[2].ToolCallID != "call_ok" {
+		t.Fatalf("expected matching valid tool response to be preserved, got %+v", decoded.Messages[2])
+	}
+}

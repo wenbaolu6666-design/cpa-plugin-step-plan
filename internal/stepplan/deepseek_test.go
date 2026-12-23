@@ -152,7 +152,29 @@ func TestDeepSeekV41FlashAdaptation(t *testing.T) {
 		t.Fatalf("unexpected topup bucket label: %q", got)
 	}
 
-	// 6. 仅声明 responses 协议的模型也可被发现。
+	// 6. 验证 QueryStepPlanRateLimit 解析出的 DeepSeek 月度额度子池（与官方控制台返回同构）。
+	dsBuckets := parseModelPoolRateLimitBuckets(&stepPlanRateLimitSnapshot{
+		Status: 1,
+		ModelPoolRateLimits: []modelPoolRateLimit{
+			{
+				PoolKey:   "deepseek",
+				Models:    []string{"deepseek-v4.1-flash"},
+				Limit:     json.Number("160000000"),
+				Used:      json.Number("0"),
+				Remaining: json.Number("160000000"),
+				ResetTime: json.Number("1800258600"),
+				Window:    "month",
+			},
+		},
+	})
+	if len(dsBuckets) != 1 || dsBuckets[0].Window != "DeepSeek 月度额度" || dsBuckets[0].RemainingFraction != 1 ||
+		!strings.Contains(dsBuckets[0].Description, "已用 0 · 剩余 1.6亿 / 1.6亿 积分") ||
+		!strings.Contains(dsBuckets[0].Description, "重置 2027-01-18 15:50") ||
+		!strings.Contains(dsBuckets[0].Description, "高峰 2x / 低谷 1x") {
+		t.Fatalf("unexpected DeepSeek pool bucket: %+v", dsBuckets)
+	}
+
+	// 7. 仅声明 responses 协议的模型也可被发现。
 	if !supportsCatalogProtocol(catalogModel{Protocols: []string{"responses"}}) {
 		t.Fatal("expected responses-only model to be discovered")
 	}

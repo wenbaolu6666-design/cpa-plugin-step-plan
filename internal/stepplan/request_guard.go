@@ -57,13 +57,16 @@ var nonTextKeys = map[string]bool{
 	"internal_chat_message_metadata_passthrough": true,
 }
 
-// applyRequestGuards 对转换后的请求体执行工具 schema 清洗与原始上下文补回。
+// applyRequestGuards 对转换后的请求体执行工具 schema 清洗、损坏工具调用剔除与原始上下文补回。
 func applyRequestGuards(payload []byte, original []byte, sourceFormat string) []byte {
 	var body map[string]json.RawMessage
 	if err := json.Unmarshal(payload, &body); err != nil || body == nil {
 		return payload
 	}
 	changed := sanitizeToolSchemas(body)
+	if sanitizeEmptyToolCalls(body) {
+		changed = true
+	}
 	if preserveOriginalContext(original, sourceFormat, body) > 0 {
 		changed = true
 	}
@@ -75,6 +78,91 @@ func applyRequestGuards(payload []byte, original []byte, sourceFormat string) []
 		return payload
 	}
 	return encoded
+}
+
+// sanitizeEmptyToolCalls 剔除会话历史中因上游异常断流或错译遗留的空名 tool_call（及其配对的 tool 结果），
+// 防止 Step Plan 后端以 HTTP 400 (tool_calls.function.name is required) 永久锁死该会话。
+func sanitizeEmptyToolCalls(body map[string]json.RawMessage) bool {
+	raw, ok := body["messages"]
+	if !ok || len(raw) == 0 {
+		return false
+	}
+	var messages []map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &messages); err != nil || len(messages) == 0 {
+		return false
+	}
+	droppedIDs := make(map[string]bool)
+	changed := false
+	cleaned := make([]map[string]json.RawMessage, 0, len(messages))
+	for _, msg := range messages {
+		var role string
+		_ = json.Unmarshal(msg["role"], &role)
+		role = strings.ToLower(strings.TrimSpace(role))
+		if role == "assistant" && len(msg["tool_calls"]) > 0 {
+			var calls []map[string]json.RawMessage
+			if json.Unmarshal(msg["tool_calls"], &calls) == nil {
+				kept := make([]map[string]json.RawMessage, 0, len(calls))
+				msgChanged := false
+				for _, tc := range calls {
+					var fn struct {
+						Name string `json:"name"`
+					}
+					if err := json.Unmarshal(tc["function"], &fn); err != nil || strings.TrimSpace(fn.Name) == "" {
+						var id string
+						_ = json.Unmarshal(tc["id"], &id)
+						if id = strings.TrimSpace(id); id != "" {
+							droppedIDs[id] = true
+						}
+						msgChanged = true
+						continue
+					}
+					kept = append(kept, tc)
+				}
+				if msgChanged {
+					changed = true
+					if len(kept) == 0 {
+						delete(msg, "tool_calls")
+						if !hasVisibleMessageContent(msg["content"]) &&
+							!hasVisibleMessageContent(msg["reasoning_content"]) &&
+							!hasVisibleMessageContent(msg["reasoning"]) {
+							continue
+						}
+					} else if encoded, err := json.Marshal(kept); err == nil {
+						msg["tool_calls"] = encoded
+					}
+				}
+			}
+		} else if role == "tool" && len(droppedIDs) > 0 {
+			var callID string
+			_ = json.Unmarshal(msg["tool_call_id"], &callID)
+			if droppedIDs[strings.TrimSpace(callID)] {
+				changed = true
+				continue
+			}
+		}
+		cleaned = append(cleaned, msg)
+	}
+	if !changed {
+		return false
+	}
+	encoded, err := json.Marshal(cleaned)
+	if err != nil {
+		return false
+	}
+	body["messages"] = encoded
+	return true
+}
+
+func hasVisibleMessageContent(raw json.RawMessage) bool {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" || trimmed == `""` || trimmed == "[]" {
+		return false
+	}
+	var text string
+	if json.Unmarshal(raw, &text) == nil {
+		return strings.TrimSpace(text) != ""
+	}
+	return true
 }
 
 // sanitizeToolSchemas 清洗 function 工具的顶层 JSON Schema。
