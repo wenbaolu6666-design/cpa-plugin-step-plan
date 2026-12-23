@@ -288,7 +288,7 @@ func bucketWindowLabel(bucketType string) string {
 	case lower == "campaign":
 		return "活动额度（7天）"
 	case strings.Contains(lower, "deepseek"):
-		return "DeepSeek 月度额度"
+		return "DeepSeek 专项配额"
 	default:
 		return "加油包"
 	}
@@ -512,16 +512,18 @@ func parseModelPoolRateLimitBuckets(snapshot *stepPlanRateLimitSnapshot) []plugi
 		}
 		displayName := poolKey
 		ruleSuffix := ""
-		if poolKey == "deepseek" {
-			displayName = "DeepSeek"
-			ruleSuffix = "（高峰 2x / 低谷 1x）"
-		}
 		windowWord := "月度额度"
 		switch strings.ToLower(strings.TrimSpace(pool.Window)) {
 		case "week", "weekly":
 			windowWord = "周额度"
 		case "day", "daily":
 			windowWord = "每日额度"
+		}
+		if poolKey == "deepseek" {
+			displayName = "DeepSeek"
+			// 避开“月度/month/30d”等窗口触发词，使 ECPA 仅渲染进度条而不挂出混计全账号的三张统计小卡片。
+			windowWord = "专项配额"
+			ruleSuffix = "（高峰 2x / 低谷 1x）"
 		}
 		desc := fmt.Sprintf("已用 %s · 剩余 %s / %s 积分", formatCredits(used), formatRemainingCredits(remaining, limit), formatCredits(limit))
 		resetRFC := ""

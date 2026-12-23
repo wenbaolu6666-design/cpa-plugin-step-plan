@@ -1,5 +1,9 @@
 # 更新日志
 
+## v0.1.26-test.ds-research.4（2026-12-23，本地测试构建）
+
+- **隐藏 DeepSeek 额度下方的误导性通用统计小卡片（免改 GUI）**：将子池标签由 `DeepSeek 月度额度` 调整为 `DeepSeek 专项配额`（避开 ECPA 的 `月度/month/30d` 窗口触发词），在不改动客户端的前提下仅保留干净的绿色进度条、已用/剩余/上限积分、重置时间与峰谷倍率提示，避免将全账号 `step-5` 请求错误计入 DeepSeek 窗口用量。
+
 ## v0.1.26-test.ds-research.3（2026-12-23，本地测试构建）
 
 - **修复跨模型切回 Step Plan 后的 `HTTP 400 (tool_calls.function.name is required)` 锁死问题**：在请求保护层新增 `sanitizeEmptyToolCalls`，当会话历史中存在因上游异常断流或协议错译遗留的空工具名 `tool_call`（如 Codex 会话 `01a2941e` 中 `name: ""` 的历史调用与 `unsupported call: ` 输出）时，自动剔除损坏调用及其配对的 `tool` 结果消息，同时完整保留合法工具调用与可见正文内容，避免切回 `step-plan/step-5` 后整个会话无法继续对话。

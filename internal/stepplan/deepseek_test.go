@@ -141,11 +141,11 @@ func TestDeepSeekV41FlashAdaptation(t *testing.T) {
 		t.Fatalf("expected chat=1 responses=1 hits, got chat=%d responses=%d", chatHits.Load(), respHits.Load())
 	}
 
-	// 5. 额度桶标签正确识别 DeepSeek 10% 月度子池，不误标为加油包。
-	if got := bucketWindowLabel("deepseek"); got != "DeepSeek 月度额度" {
+	// 5. 额度桶标签正确识别 DeepSeek 10% 子池，避开“月度”触发词以隐藏混计全账号的三张窗口统计小卡片。
+	if got := bucketWindowLabel("deepseek"); got != "DeepSeek 专项配额" {
 		t.Fatalf("unexpected deepseek bucket label: %q", got)
 	}
-	if got := bucketWindowLabel("third_party_deepseek_monthly"); got != "DeepSeek 月度额度" {
+	if got := bucketWindowLabel("third_party_deepseek_monthly"); got != "DeepSeek 专项配额" {
 		t.Fatalf("unexpected deepseek monthly bucket label: %q", got)
 	}
 	if got := bucketWindowLabel("topup"); got != "加油包" {
@@ -167,7 +167,7 @@ func TestDeepSeekV41FlashAdaptation(t *testing.T) {
 			},
 		},
 	})
-	if len(dsBuckets) != 1 || dsBuckets[0].Window != "DeepSeek 月度额度" || dsBuckets[0].RemainingFraction != 1 ||
+	if len(dsBuckets) != 1 || dsBuckets[0].Window != "DeepSeek 专项配额" || dsBuckets[0].RemainingFraction != 1 ||
 		!strings.Contains(dsBuckets[0].Description, "已用 0 · 剩余 1.6亿 / 1.6亿 积分") ||
 		!strings.Contains(dsBuckets[0].Description, "重置 2027-01-18 15:50") ||
 		!strings.Contains(dsBuckets[0].Description, "高峰 2x / 低谷 1x") {
