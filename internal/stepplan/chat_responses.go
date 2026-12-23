@@ -65,6 +65,10 @@ func chatReplyAsResponses(ctx context.Context, data []byte, model, tier string, 
 		len(result.Output) < 2 || result.Output[0] != '[' {
 		return nil, errors.New("unable to convert Step Plan Chat reply to Responses")
 	}
+	var snapshot responseSnapshot
+	if json.Unmarshal(converted, &snapshot) != nil || snapshot.checkNames() != nil {
+		return nil, errMissingToolName
+	}
 	return adaptResponsesServiceTier(setResponseModel(converted, model), tier, true), nil
 }
 
@@ -88,16 +92,11 @@ func chatEventsAsResponses(ctx context.Context, body io.Reader, model, tier stri
 			if terminal {
 				break
 			}
-			var event struct {
-				Type string `json:"type"`
+			done, err := inspectResponsesFrame(frame)
+			if err != nil {
+				return err
 			}
-			if json.Unmarshal(eventData(frame), &event) != nil || event.Type == "" {
-				return errors.New("unable to convert Step Plan Chat event to Responses")
-			}
-			switch event.Type {
-			case "response.completed", "response.incomplete", "response.failed":
-				terminal = true
-			}
+			terminal = done
 			if updated, ok := adaptResponsesEventFields(frame, tier, model, true); ok {
 				frame = updated
 			}

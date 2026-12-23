@@ -127,6 +127,10 @@ func (p *Plugin) execute(raw []byte, stream bool) (any, error) {
 		return nil, pluginabi.NewError("upstream_response", "Unable to read Step Plan response", http.StatusBadGateway)
 	}
 	if useResponses {
+		var result responseSnapshot
+		if json.Unmarshal(data, &result) != nil || result.checkNames() != nil {
+			return nil, pluginabi.NewError("upstream_response", "Invalid Step Plan Responses tool output", http.StatusBadGateway)
+		}
 		return pluginapi.ExecutorResponse{Payload: injectResponsesServiceTier(setResponseModel(data, model), resolvedTier), Headers: headers}, nil
 	}
 	data = sanitizeChatCompletion(data)

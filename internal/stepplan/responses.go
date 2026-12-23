@@ -41,6 +41,7 @@ func responsesRequestBody(raw []byte, model string, stream bool) ([]byte, error)
 	if err := json.Unmarshal(raw, &body); err != nil || body == nil {
 		return nil, fmt.Errorf("expected an OpenAI Responses JSON object")
 	}
+	sanitizeResponsesInput(body)
 	body["model"], _ = json.Marshal(model)
 	if stream {
 		body["stream"] = json.RawMessage("true")
@@ -118,7 +119,7 @@ func (p *Plugin) forwardResponsesStreamWithRetry(
 				continue
 			}
 		}
-		detail := pluginabi.NewError("upstream_stream", "Step Plan responses stream ended before completion: "+err.Error(), http.StatusBadGateway)
+		detail := pluginabi.NewError("stream_truncated", "Step Plan responses stream ended before completion: "+err.Error(), http.StatusBadGateway)
 		_ = p.call(pluginabi.MethodHostStreamClose, map[string]any{"stream_id": id, "error": detail.Message, "error_detail": detail})
 		return
 	}
@@ -139,9 +140,11 @@ func responsesStreamEvents(body io.Reader, resolvedTier, responseModel string, e
 			event.Reset()
 			event.Write(chunk)
 		}
-		if responsesEventTerminates(chunk) {
-			sawCompleted = true
+		terminal, err := inspectResponsesFrame(chunk)
+		if err != nil {
+			return err
 		}
+		sawCompleted = terminal
 		event.WriteString("\n")
 		if err := emit(event.Bytes()); err != nil {
 			return err
@@ -151,15 +154,12 @@ func responsesStreamEvents(body io.Reader, resolvedTier, responseModel string, e
 	}
 	for scanner.Scan() {
 		line := scanner.Bytes()
-		if payload, ok := bytes.CutPrefix(line, []byte("data:")); ok && bytes.Equal(bytes.TrimSpace(payload), []byte("[DONE]")) {
-			if err := flushEvent(); err != nil {
-				return err
-			}
-			return nil
-		}
 		if len(line) == 0 {
 			if err := flushEvent(); err != nil {
 				return err
+			}
+			if sawCompleted {
+				return nil
 			}
 			continue
 		}
@@ -179,12 +179,6 @@ func responsesStreamEvents(body io.Reader, resolvedTier, responseModel string, e
 		return nil
 	}
 	return io.ErrUnexpectedEOF
-}
-
-func responsesEventTerminates(chunk []byte) bool {
-	return bytes.Contains(chunk, []byte("response.completed")) ||
-		bytes.Contains(chunk, []byte("response.failed")) ||
-		bytes.Contains(chunk, []byte("response.incomplete"))
 }
 
 // injectResponsesEventFields 仅对携带 response 对象的事件归一模型名与成交渠道，增量事件零解析直通。
@@ -303,6 +297,7 @@ func responsesToChatRequestBody(raw []byte, model string, stream bool) ([]byte, 
 	if err := json.Unmarshal(raw, &body); err != nil || body == nil {
 		return nil, fmt.Errorf("expected an OpenAI Responses JSON object")
 	}
+	cleaned := sanitizeResponsesInput(body)
 	out := map[string]json.RawMessage{}
 	out["model"], _ = json.Marshal(model)
 	if stream {
@@ -346,6 +341,12 @@ func responsesToChatRequestBody(raw []byte, model string, stream bool) ([]byte, 
 		}
 	}
 	if usesExtendedResponsesTools(body) {
+		if cleaned {
+			raw, err = json.Marshal(body)
+			if err != nil {
+				return nil, err
+			}
+		}
 		if err := applyExtendedResponsesToolContract(raw, model, stream, out); err != nil {
 			return nil, err
 		}
@@ -371,8 +372,11 @@ func responsesInputToMessages(rawInput json.RawMessage) []map[string]any {
 	messages := []map[string]any{}
 	for _, item := range items {
 		switch rawString(item["type"]) {
-		case "message":
+		case "message", "":
 			role := rawString(item["role"])
+			if role == "" && rawString(item["type"]) == "" {
+				continue
+			}
 			if role == "" {
 				role = "user"
 			}

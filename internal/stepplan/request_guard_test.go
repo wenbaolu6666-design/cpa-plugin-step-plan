@@ -323,3 +323,17 @@ func TestSanitizeEmptyToolCallsDropsBrokenCallAndPairedOutput(t *testing.T) {
 		t.Fatalf("expected matching valid tool response to be preserved, got %+v", decoded.Messages[2])
 	}
 }
+
+func TestChatGuardKeepsOtherToolsAndReusedIDs(t *testing.T) {
+	raw := []byte(`{"messages":[
+        {"role":"assistant","content":null,"tool_calls":[{"id":"old","type":"function","function":{"name":""}}]},
+        {"role":"tool","tool_call_id":"old","content":"discard"},
+        {"role":"assistant","content":"keep","tool_calls":[{"id":"old","type":"function","function":{"name":"lookup","arguments":"{}"}},{"id":"free","type":"custom","custom":{"name":"patch","input":"test"}}]},
+        {"role":"tool","tool_call_id":"old","content":"valid-result"},
+        {"role":"tool","tool_call_id":"free","content":"custom-result"}
+    ]}`)
+	got := string(applyRequestGuards(raw, nil, "openai"))
+	if strings.Contains(got, "discard") || !strings.Contains(got, "valid-result") || !strings.Contains(got, "custom-result") || !strings.Contains(got, "lookup") {
+		t.Fatalf("wrong cleanup: %s", got)
+	}
+}

@@ -104,18 +104,28 @@ func sanitizeEmptyToolCalls(body map[string]json.RawMessage) bool {
 				kept := make([]map[string]json.RawMessage, 0, len(calls))
 				msgChanged := false
 				for _, tc := range calls {
+					var id, kind string
+					_ = json.Unmarshal(tc["id"], &id)
+					_ = json.Unmarshal(tc["type"], &kind)
+					id = strings.TrimSpace(id)
+					// Custom tools have no function member. Do not discard
+					// their raw input or a result for a later reuse of an ID.
+					if kind != "" && kind != "function" {
+						delete(droppedIDs, id)
+						kept = append(kept, tc)
+						continue
+					}
 					var fn struct {
 						Name string `json:"name"`
 					}
 					if err := json.Unmarshal(tc["function"], &fn); err != nil || strings.TrimSpace(fn.Name) == "" {
-						var id string
-						_ = json.Unmarshal(tc["id"], &id)
-						if id = strings.TrimSpace(id); id != "" {
+						if id != "" {
 							droppedIDs[id] = true
 						}
 						msgChanged = true
 						continue
 					}
+					delete(droppedIDs, id)
 					kept = append(kept, tc)
 				}
 				if msgChanged {
@@ -124,7 +134,10 @@ func sanitizeEmptyToolCalls(body map[string]json.RawMessage) bool {
 						delete(msg, "tool_calls")
 						if !hasVisibleMessageContent(msg["content"]) &&
 							!hasVisibleMessageContent(msg["reasoning_content"]) &&
-							!hasVisibleMessageContent(msg["reasoning"]) {
+							!hasVisibleMessageContent(msg["reasoning"]) &&
+							!hasVisibleMessageContent(msg["refusal"]) &&
+							!hasVisibleMessageContent(msg["audio"]) &&
+							!hasVisibleMessageContent(msg["function_call"]) {
 							continue
 						}
 					} else if encoded, err := json.Marshal(kept); err == nil {
@@ -136,6 +149,7 @@ func sanitizeEmptyToolCalls(body map[string]json.RawMessage) bool {
 			var callID string
 			_ = json.Unmarshal(msg["tool_call_id"], &callID)
 			if droppedIDs[strings.TrimSpace(callID)] {
+				delete(droppedIDs, strings.TrimSpace(callID))
 				changed = true
 				continue
 			}
