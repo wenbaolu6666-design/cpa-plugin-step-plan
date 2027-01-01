@@ -53,6 +53,7 @@ func responsesRequestBody(raw []byte, model string, stream bool) ([]byte, error)
 		delete(body, "response_format")
 		delete(body, "reasoning_format")
 	}
+	normalizeStepPlanRequestCompatibility(body, model)
 	return json.Marshal(body)
 }
 
@@ -79,16 +80,51 @@ func (p *Plugin) sendResponsesCompletion(ctx context.Context, apiBase, key strin
 	return validateCompletionResponse(response, stream)
 }
 
-// openResponsesCompletion 科研专属/自定义端点或官方支持原生 Responses 的模型直连 /responses。
-func (p *Plugin) openResponsesCompletion(ctx context.Context, apiBase, key string, body []byte, stream, includePlanClientHeader bool, tier string) (*http.Response, string, error) {
-	response, err := p.sendResponsesCompletion(ctx, apiBase, key, body, stream, includePlanClientHeader)
+// openResponsesCompletion 为科研端点保留直连，为官方模型优先使用活动额度与排队通道。
+func (p *Plugin) openResponsesCompletion(ctx context.Context, apiBase, key string, body []byte, stream, isOfficialPlan bool, model, sessionID string) (*http.Response, string, error) {
+	endpointURL := strings.TrimRight(apiBase, "/") + "/responses"
+	if !isOfficialPlan {
+		response, err := p.sendResponsesCompletion(ctx, apiBase, key, body, stream, false)
+		if err != nil {
+			return nil, "", err
+		}
+		return response, serviceTierResearch, nil
+	}
+	if p.shouldUseDesktopCampaignMode(ctx, key) {
+		response, err := p.sendDesktopCampaignResponses(ctx, apiBase, endpointURL, key, body, stream, sessionID)
+		if err == nil {
+			return response, serviceTierCampaign, nil
+		}
+		if !mayIndicateCampaignDepletion(err) || !p.confirmCampaignExhaustedOrExpired(ctx, key) {
+			return nil, "", err
+		}
+	}
+	response, err := p.sendResponsesCompletion(ctx, apiBase, key, body, stream, true)
 	if err != nil {
 		return nil, "", err
 	}
-	if tier == "" {
-		tier = serviceTierResearch
+	return response, serviceTierSubscription, nil
+}
+
+func (p *Plugin) sendDesktopCampaignResponses(ctx context.Context, apiBase, endpointURL, key string, body []byte, stream bool, sessionID string) (*http.Response, error) {
+	headers := make(http.Header)
+	headers.Set("Authorization", "Bearer "+key)
+	headers.Set("Content-Type", "application/json")
+	headers.Set("X-Step-Client", stepDesktopClientName)
+	headers.Set("X-Step-Client-Version", p.getDesktopVersion())
+	if sessionID == "" {
+		sessionID = newRandomUUID()
 	}
-	return response, tier, nil
+	headers.Set("X-Session-Id", sessionID)
+	headers.Set("Accept", "application/json")
+	if stream {
+		headers.Set("Accept", "text/event-stream")
+	}
+	response, err := p.doCompletionWithStepQueue(ctx, endpointURL, headers, body, p.resolveStepQueueEndpoint(apiBase))
+	if err != nil {
+		return nil, err
+	}
+	return validateCompletionResponse(response, stream)
 }
 
 func (p *Plugin) forwardResponsesStreamWithRetry(
@@ -135,6 +171,11 @@ func responsesStreamEvents(body io.Reader, resolvedTier, responseModel string, e
 			return nil
 		}
 		chunk := event.Bytes()
+		if updated, ok := normalizeResponsesEventPhase(chunk); ok {
+			chunk = updated
+			event.Reset()
+			event.Write(chunk)
+		}
 		if updated, ok := injectResponsesEventFields(chunk, resolvedTier, responseModel); ok {
 			chunk = updated
 			event.Reset()
@@ -183,7 +224,7 @@ func responsesStreamEvents(body io.Reader, resolvedTier, responseModel string, e
 
 // injectResponsesEventFields 仅对携带 response 对象的事件归一模型名与成交渠道，增量事件零解析直通。
 func injectResponsesEventFields(eventBytes []byte, tier, responseModel string) ([]byte, bool) {
-	return adaptResponsesEventFields(eventBytes, tier, responseModel, false)
+	return adaptResponsesEventFields(eventBytes, tier, responseModel, true)
 }
 
 func adaptResponsesEventFields(eventBytes []byte, tier, responseModel string, replaceTier bool) ([]byte, bool) {
@@ -351,6 +392,7 @@ func responsesToChatRequestBody(raw []byte, model string, stream bool) ([]byte, 
 			return nil, err
 		}
 	}
+	normalizeStepPlanRequestCompatibility(out, model)
 	return json.Marshal(out)
 }
 

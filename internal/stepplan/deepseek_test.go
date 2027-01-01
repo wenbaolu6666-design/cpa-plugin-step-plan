@@ -35,28 +35,32 @@ func TestDeepSeekV41FlashAdaptation(t *testing.T) {
 			fmt.Fprintf(w, `{"status":1,"server_time":%d,"total":{"credit_total":"200","credit_residual":"200"},"grants":[{"status":2,"credit_total":"200","credit_residual":"200","expire_at":%d,"usable_now":true}]}`, now, now+3600)
 		case "/step_plan/v1/chat/completions":
 			chatHits.Add(1)
-			if r.Header.Get("X-Step-Client") != clientName {
-				t.Errorf("DeepSeek chat must bypass desktop campaign header, got X-Step-Client=%q", r.Header.Get("X-Step-Client"))
+			if r.Header.Get("X-Step-Client") != stepDesktopClientName {
+				t.Errorf("DeepSeek chat must use desktop campaign header, got X-Step-Client=%q", r.Header.Get("X-Step-Client"))
 			}
-			if r.Header.Get(queueIDHeader) != "" {
-				t.Errorf("DeepSeek chat must not attach desktop queue header, got %q", r.Header.Get(queueIDHeader))
+			if r.Header.Get(queueIDHeader) == "" {
+				t.Errorf("DeepSeek chat must attach desktop queue header, got %q", r.Header.Get(queueIDHeader))
 			}
 			var body struct {
 				Model           string `json:"model"`
 				ReasoningEffort string `json:"reasoning_effort"`
+				ServiceTier     string `json:"service_tier"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 				t.Errorf("decode chat body: %v", err)
 			}
-			if body.Model != "deepseek-v4.1-flash" || body.ReasoningEffort != "none" {
+			if body.Model != "deepseek-v4.1-flash" || body.ReasoningEffort != "max" || body.ServiceTier != "priority" {
 				t.Errorf("unexpected chat body: %+v", body)
 			}
 			w.Header().Set("Content-Type", "application/json")
 			fmt.Fprint(w, `{"id":"chat-ds","model":"deepseek-v4.1-flash","choices":[{"message":{"content":"ds-chat-ok"}}]}`)
 		case "/step_plan/v1/responses":
 			respHits.Add(1)
-			if r.Header.Get("X-Step-Client") != clientName {
-				t.Errorf("DeepSeek responses must carry standard client header, got %q", r.Header.Get("X-Step-Client"))
+			if r.Header.Get("X-Step-Client") != stepDesktopClientName {
+				t.Errorf("DeepSeek responses must use desktop campaign header, got %q", r.Header.Get("X-Step-Client"))
+			}
+			if r.Header.Get(queueIDHeader) == "" {
+				t.Errorf("DeepSeek responses must attach desktop queue header, got %q", r.Header.Get(queueIDHeader))
 			}
 			var body map[string]any
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -73,8 +77,14 @@ func TestDeepSeekV41FlashAdaptation(t *testing.T) {
 			if body["prompt_cache_key"] != "cache-1" {
 				t.Errorf("responses body must preserve prompt_cache_key, got %v", body["prompt_cache_key"])
 			}
+			if body["service_tier"] != "priority" {
+				t.Errorf("responses body must normalize ultrafast to priority, got %v", body["service_tier"])
+			}
+			if reasoning, ok := body["reasoning"].(map[string]any); !ok || reasoning["effort"] != "max" {
+				t.Errorf("responses body must normalize ultra to max, got %v", body["reasoning"])
+			}
 			w.Header().Set("Content-Type", "application/json")
-			fmt.Fprint(w, `{"id":"resp-ds","object":"response","model":"deepseek-v4.1-flash","output":[]}`)
+			fmt.Fprint(w, `{"id":"resp-ds","object":"response","model":"deepseek-v4.1-flash","service_tier":"priority","output":[]}`)
 		default:
 			http.NotFound(w, r)
 		}
@@ -86,6 +96,7 @@ func TestDeepSeekV41FlashAdaptation(t *testing.T) {
 	p.desktopFeedURL = ""
 	p.authBase = server.URL
 	p.apiBase = server.URL + "/step_plan/v1"
+	p.customQueueEndpoint = server.URL + "/queue"
 	p.stepCodeLoginPath = filepath.Join(t.TempDir(), "missing.json")
 
 	// 1. 上游尚未开放 DeepSeek V4.1 Flash 时，绝不伪造硬编码模型。
@@ -96,7 +107,7 @@ func TestDeepSeekV41FlashAdaptation(t *testing.T) {
 		t.Fatalf("must not fabricate deepseek model when absent upstream: %+v err=%v", modelsBefore.Models, err)
 	}
 
-	// 2. 上游开放后自动发现并补齐 1M / 384K / 多模态 / none,low,high,max 思考档位与 deepseek 归属。
+	// 2. 上游开放后自动发现并补齐 1M / 384K / 多模态 / 官方档位与 Codex 兼容档位。
 	hasDSInCatalog.Store(true)
 	modelsAfter, err := p.modelsForAuth(marshal(t, pluginapi.AuthModelRequest{
 		AuthProvider: ProviderID, Metadata: map[string]any{"api_key": "sub-key"},
@@ -110,31 +121,31 @@ func TestDeepSeekV41FlashAdaptation(t *testing.T) {
 		!slices.Contains(ds.SupportedInputModalities, "IMAGE") ||
 		!slices.Contains(ds.SupportedInputModalities, "VIDEO") ||
 		ds.Thinking == nil || !ds.Thinking.ZeroAllowed ||
-		!slices.Equal(ds.Thinking.Levels, []string{"none", "low", "high", "max"}) {
+		!slices.Equal(ds.Thinking.Levels, []string{"none", "low", "high", "max", "minimal", "medium", "xhigh", "ultra"}) {
 		t.Fatalf("unexpected DeepSeek model metadata: %+v", ds)
 	}
 
-	// 3. 即使账号有可用活动赠送包，Chat 调用 DeepSeek 仍绕过桌面活动渠道并标注 subscription。
+	// 3. 账号有可用活动赠送包时，Chat 调用 DeepSeek 走桌面活动渠道并标注 campaign。
 	chatResp, err := p.execute(marshal(t, executionRequest{
 		ExecutorRequest: pluginapi.ExecutorRequest{
 			Model: "step-plan/deepseek-v4.1-flash", Format: "chat-completions", AuthProvider: ProviderID,
 			AuthMetadata: map[string]any{"api_key": "sub-key"},
-			Payload:      []byte(`{"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"none"}`),
+			Payload:      []byte(`{"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"ultra","service_tier":"ultrafast"}`),
 		},
 	}), false)
-	if err != nil || !strings.Contains(string(chatResp.(pluginapi.ExecutorResponse).Payload), `"service_tier":"subscription"`) {
+	if err != nil || !strings.Contains(string(chatResp.(pluginapi.ExecutorResponse).Payload), `"service_tier":"campaign"`) {
 		t.Fatalf("DeepSeek chat failed or wrong service_tier: resp=%+v err=%v", chatResp, err)
 	}
 
-	// 4. Responses 调用 DeepSeek 直通 /step_plan/v1/responses 并剥离会触发 400 的旧 Chat 参数。
+	// 4. Responses 调用 DeepSeek 走活动渠道，剥离旧参数并覆盖上游回显的 priority 归因。
 	respOut, err := p.execute(marshal(t, executionRequest{
 		ExecutorRequest: pluginapi.ExecutorRequest{
 			Model: "step-plan/deepseek-v4.1-flash", Format: "openai-response", AuthProvider: ProviderID,
 			AuthMetadata: map[string]any{"api_key": "sub-key"},
-			Payload:      []byte(`{"input":"hi","prompt_cache_key":"cache-1","stop":["END"],"response_format":{"type":"json_object"},"reasoning_format":"deepseek-style"}`),
+			Payload:      []byte(`{"input":"hi","prompt_cache_key":"cache-1","stop":["END"],"response_format":{"type":"json_object"},"reasoning_format":"deepseek-style","reasoning":{"effort":"ultra"},"service_tier":"ultrafast"}`),
 		},
 	}), false)
-	if err != nil || !strings.Contains(string(respOut.(pluginapi.ExecutorResponse).Payload), `"service_tier":"subscription"`) {
+	if err != nil || !strings.Contains(string(respOut.(pluginapi.ExecutorResponse).Payload), `"service_tier":"campaign"`) {
 		t.Fatalf("DeepSeek responses failed or wrong service_tier: resp=%+v err=%v", respOut, err)
 	}
 	if chatHits.Load() != 1 || respHits.Load() != 1 {
@@ -180,4 +191,44 @@ func TestDeepSeekV41FlashAdaptation(t *testing.T) {
 	}
 	// 防止未使用的导入检查（pluginabi）。
 	_ = pluginabi.MethodPluginRegister
+}
+
+func TestDeepSeekResponsesCampaignFallback(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case creditGrantsPath:
+			fmt.Fprint(w, `{"status":1,"grants":[]}`)
+		case "/step_plan/v1/responses":
+			if r.Header.Get("X-Step-Client") != clientName {
+				t.Errorf("expected standard client header after campaign depletion, got %q", r.Header.Get("X-Step-Client"))
+			}
+			if r.Header.Get(queueIDHeader) != "" {
+				t.Errorf("standard fallback must not carry queue header, got %q", r.Header.Get(queueIDHeader))
+			}
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"id":"resp-ds","object":"response","model":"deepseek-v4.1-flash","service_tier":"priority","output":[]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	p := NewPlugin(nil)
+	defer p.cancel()
+	p.desktopFeedURL = ""
+	p.authBase = server.URL
+	p.apiBase = server.URL + "/step_plan/v1"
+	p.customQueueEndpoint = server.URL + "/queue"
+	p.stepCodeLoginPath = filepath.Join(t.TempDir(), "missing.json")
+
+	resp, err := p.execute(marshal(t, executionRequest{
+		ExecutorRequest: pluginapi.ExecutorRequest{
+			Model: "step-plan/deepseek-v4.1-flash", Format: "openai-response", AuthProvider: ProviderID,
+			AuthMetadata: map[string]any{"api_key": "sub-key"},
+			Payload:      []byte(`{"input":"hi","reasoning":{"effort":"max"},"service_tier":"priority"}`),
+		},
+	}), false)
+	if err != nil || !strings.Contains(string(resp.(pluginapi.ExecutorResponse).Payload), `"service_tier":"subscription"`) {
+		t.Fatalf("DeepSeek responses fallback failed or wrong service_tier: resp=%+v err=%v", resp, err)
+	}
 }

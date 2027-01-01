@@ -69,6 +69,7 @@ func chatReplyAsResponses(ctx context.Context, data []byte, model, tier string, 
 	if json.Unmarshal(converted, &snapshot) != nil || snapshot.checkNames() != nil {
 		return nil, errMissingToolName
 	}
+	converted = normalizeResponsesCompletionPhase(converted)
 	return adaptResponsesServiceTier(setResponseModel(converted, model), tier, true), nil
 }
 
@@ -97,6 +98,9 @@ func chatEventsAsResponses(ctx context.Context, body io.Reader, model, tier stri
 				return err
 			}
 			terminal = done
+			if updated, ok := normalizeResponsesEventPhase(frame); ok {
+				frame = updated
+			}
 			if updated, ok := adaptResponsesEventFields(frame, tier, model, true); ok {
 				frame = updated
 			}

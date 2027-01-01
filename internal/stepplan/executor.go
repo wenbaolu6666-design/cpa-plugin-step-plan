@@ -78,11 +78,7 @@ func (p *Plugin) execute(raw []byte, stream bool) (any, error) {
 	ctx, cancel := context.WithTimeout(p.ctx, 25*time.Minute)
 	send := func(sendCtx context.Context, payload []byte) (*http.Response, string, error) {
 		if useResponses {
-			tier := serviceTierResearch
-			if isOfficialPlan {
-				tier = serviceTierSubscription
-			}
-			return p.openResponsesCompletion(sendCtx, targetBase, targetKey, payload, stream, isOfficialPlan, tier)
+			return p.openResponsesCompletion(sendCtx, targetBase, targetKey, payload, stream, isOfficialPlan, model, sessionID)
 		}
 		return p.openCompletion(sendCtx, targetBase, targetKey, payload, stream, isOfficialPlan, model, sessionID)
 	}
@@ -131,7 +127,8 @@ func (p *Plugin) execute(raw []byte, stream bool) (any, error) {
 		if json.Unmarshal(data, &result) != nil || result.checkNames() != nil {
 			return nil, pluginabi.NewError("upstream_response", "Invalid Step Plan Responses tool output", http.StatusBadGateway)
 		}
-		return pluginapi.ExecutorResponse{Payload: injectResponsesServiceTier(setResponseModel(data, model), resolvedTier), Headers: headers}, nil
+		data = normalizeResponsesCompletionPhase(data)
+		return pluginapi.ExecutorResponse{Payload: adaptResponsesServiceTier(setResponseModel(data, model), resolvedTier, true), Headers: headers}, nil
 	}
 	data = sanitizeChatCompletion(data)
 	if clientUsesResponses {
@@ -171,6 +168,7 @@ func requestBody(raw []byte, model string, stream bool) ([]byte, error) {
 		body["stream"] = json.RawMessage("false")
 		delete(body, "stream_options")
 	}
+	normalizeStepPlanRequestCompatibility(body, model)
 	return json.Marshal(body)
 }
 
@@ -186,8 +184,7 @@ func (p *Plugin) openCompletion(ctx context.Context, apiBase, key string, body [
 		return resp, serviceTierResearch, nil
 	}
 
-	// 官方 Step Plan 第三方模型（如 DeepSeek V4.1 Flash）不走 StepCode 桌面活动与排队通道，直走常规订阅通道。
-	if !isDeepSeekModel(model) && p.shouldUseDesktopCampaignMode(ctx, key) {
+	if p.shouldUseDesktopCampaignMode(ctx, key) {
 		resp, err := p.sendDesktopCampaignCompletion(ctx, apiBase, endpointURL, key, body, stream, sessionID)
 		if err == nil {
 			return resp, serviceTierCampaign, nil

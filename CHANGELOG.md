@@ -1,5 +1,28 @@
 # 更新日志
 
+## v0.1.26（2027-01-01）
+
+- 新增对 Step Plan `deepseek-v4.1-flash` 的动态发现与完整适配，提供 1M 上下文、多模态和推理档位支持；科研专属通道可通过开关独立启用。
+- DeepSeek 现在优先消耗活动额度，活动包耗尽或过期后才回退月度订阅；额度页分别展示活动、订阅和 DeepSeek 专项配额，响应记录准确标注实际扣费渠道。
+- 修复跨模型切换后历史空工具名导致 HTTP 400、流在完成前关闭、Codex `Ultra`/`ultrafast` 档位不兼容，以及浏览器完成标记显示为正文的问题。
+- 建议所有使用 DeepSeek、工具调用或 Codex 自定义档位的用户升级。热更新插件即可生效，无需重新登录。
+
+## v0.1.26-test.ds-research.10（2027-01-01，本地测试构建）
+
+- 修复 DeepSeek 未使用活动额度的问题。Chat 与原生 Responses 现在优先走 StepCode 活动额度与排队通道，活动包耗尽或过期后才回退常规订阅；响应归因同步标记为 `campaign` 或 `subscription`，不再误记为 `priority`。
+- 建议使用 `step-plan/deepseek-v4.1-flash` 的用户升级。无需重新登录或重启 GUI。
+
+## v0.1.26-test.ds-research.9（2026-12-24，本地测试构建）
+
+- 修复浏览器完成标记 `::browser-complete{title="..."}` 在 Codex 对话中直接显示为正文的问题。单独成条的标记现在会以 `commentary` 阶段返回，普通正文和混合文本保持不变。
+- 建议在使用 Step Plan 进行浏览器自动化的用户升级。无需重新登录或重启 GUI。
+
+## v0.1.26-test.ds-research.8（2026-12-24，本地测试构建）
+
+- 修复 Codex 使用 `Ultra` 思考档位或 `ultrafast` 服务档位时，Step Plan 返回 HTTP 400 的问题。上游请求自动将 `ultra` 映射为 `max`，将 `ultrafast` 映射为 `priority`；DeepSeek 的 `medium`、`xhigh` 也会映射到其支持的 `high`、`max`。
+- 将插件已归一化的 Codex 兼容档位写入模型能力清单，避免请求在 CPA 核心校验阶段被提前拒绝。
+- 建议使用 Codex 自定义思考/服务档位的 Step Plan 用户升级。模型、凭据、额度与科研通道配置保持不变。
+
 ## v0.1.26-test.ds-research.6（2026-12-24，本地测试构建）
 
 - 修复 Chat 历史清理中自定义工具和后来复用相同 ID 的有效调用结果可能被一并移除的问题。保留普通文本、拒答内容与音频消息。

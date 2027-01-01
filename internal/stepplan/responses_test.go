@@ -143,9 +143,9 @@ func TestResponsesToChatRequestBody(t *testing.T) {
 
 func TestResponsesStreamEventsDetectsCompletion(t *testing.T) {
 	stream := "event: response.created\n" +
-		"data: {\"type\":\"response.created\",\"response\":{\"model\":\"upstream\",\"status\":\"in_progress\"}}\n\n" +
+		"data: {\"type\":\"response.created\",\"response\":{\"model\":\"upstream\",\"status\":\"in_progress\",\"service_tier\":\"priority\"}}\n\n" +
 		"event: response.completed\n" +
-		"data: {\"type\":\"response.completed\",\"response\":{\"model\":\"upstream\",\"status\":\"completed\"}}\n\n"
+		"data: {\"type\":\"response.completed\",\"response\":{\"model\":\"upstream\",\"status\":\"completed\",\"service_tier\":\"priority\"}}\n\n"
 	var emitted [][]byte
 	err := responsesStreamEvents(strings.NewReader(stream), "research", "step-5", func(chunk []byte) error {
 		emitted = append(emitted, chunk)

@@ -202,3 +202,14 @@ func TestChatAsResponsesTerminalTruth(t *testing.T) {
 		})
 	}
 }
+
+func TestChatReplyAsResponsesMarksBrowserCompletePhase(t *testing.T) {
+	data := []byte(`{"id":"chatcmpl-marker","object":"chat.completion","created":123,"model":"step-5","choices":[{"index":0,"message":{"role":"assistant","content":"::browser-complete{title=\"Test marker\"}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}`)
+	converted, err := chatReplyAsResponses(context.Background(), data, "step-5", "campaign", []byte(responseFixtureRequest), []byte(responseFixtureRequest))
+	if err != nil {
+		t.Fatalf("chatReplyAsResponses: %v", err)
+	}
+	if !strings.Contains(string(converted), `"phase":"commentary"`) {
+		t.Fatalf("expected browser completion marker to be commentary: %s", converted)
+	}
+}

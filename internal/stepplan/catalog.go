@@ -115,6 +115,7 @@ func (p *Plugin) appendCatalogModels(dest *[]pluginapi.ModelInfo, seen map[strin
 				efforts = []string{"low", "medium", "high", "xhigh", "max", "ultra"}
 			}
 		}
+		efforts = withStepPlanCompatibilityEfforts(id, efforts)
 
 		row := pluginapi.ModelInfo{
 			ID: modelPrefix + exposed, Name: exposed, DisplayName: exposed,
